@@ -10,6 +10,7 @@ use std::{
     process::Command,
     rc::Rc,
 };
+mod f2;
 const NOW: u64 = 10_000;
 const GRID: ServiceId = ServiceId([21; 16]);
 const ISSUER: AuthorityId = AuthorityId([1; 16]);

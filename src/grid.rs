@@ -10,6 +10,8 @@ use std::{
     path::Path,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+mod live_gate;
+pub use live_gate::*;
 
 pub trait Clock {
     fn now_ms(&self) -> Result<u64>;
@@ -210,6 +212,8 @@ struct Live {
     admission: SignedAdmission,
     observation: GridObservation,
     monotonic_deadline: Option<u64>,
+    local_start: bool,
+    local_delivery: Option<live_gate::LocalDelivery>,
     // Secret only held in memory; commitment alone is persisted.
     recovery_secret: [u8; 32],
 }
@@ -321,6 +325,7 @@ pub struct Grid<C: Clock> {
     challenges: BTreeMap<WorkerId, RegistrationChallenge>,
     proposals: BTreeMap<LeaseId, Pending>,
     live: BTreeMap<LeaseId, Live>,
+    local_tickets: BTreeMap<(AuthorityId, TicketId), live_gate::TicketRecord>,
 }
 impl<C: Clock> Grid<C> {
     fn read_checkpoint(&mut self) -> Result<ReadCheckpoint> {
@@ -669,6 +674,7 @@ impl<C: Clock> Grid<C> {
             challenges: BTreeMap::new(),
             proposals: BTreeMap::new(),
             live: BTreeMap::new(),
+            local_tickets: BTreeMap::new(),
         })
     }
     /// Legacy/local-clock-only entry point is deliberately non-operational.
@@ -783,6 +789,7 @@ impl<C: Clock> Grid<C> {
             challenges: BTreeMap::new(),
             proposals: BTreeMap::new(),
             live: BTreeMap::new(),
+            local_tickets: BTreeMap::new(),
         })
     }
     fn now(&mut self) -> Result<u64> {
@@ -1513,6 +1520,8 @@ impl<C: Clock> Grid<C> {
                 admission: admission.clone(),
                 observation: pending.observation,
                 monotonic_deadline: None,
+                local_start: false,
+                local_delivery: None,
                 recovery_secret: secret,
             },
         );
