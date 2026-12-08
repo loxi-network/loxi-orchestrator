@@ -1,5 +1,10 @@
 # LOXI-34 — Orchestrator V1
 
+LOXI-40 F1 extends this reviewed baseline. Its mandatory observation gate and
+private snapshot V2 (V1 reopen deliberately rejected) are specified in
+[GRID-OBSERVATION-F1.md](GRID-OBSERVATION-F1.md). The V1 descriptions below
+remain historical evidence of the base, not a migration instruction.
+
 Estado: candidato de infraestructura local para revisión independiente. Usa el contrato publicado `loxi-core` como dependencia Git privada con rev exacta `9313bd761f96da1b609326ef77dedbc1bc24bbb5` (tree `b1aa5a834e1fd338fe98ddc09c1f5070f3785fd0`); Cargo.lock conserva la URL y commit. No copia DTOs, codec, hashing, identidades o reglas de binding Core. No IA/logística, SDK concreto, ejecución de modelos, pagos ni producción.
 
 ## 1. Alcance y arquitectura

@@ -166,6 +166,12 @@ impl SessionHandle {
     pub fn connection(&self) -> ConnectionId {
         self.connection
     }
+    pub fn epoch(&self) -> EpochId {
+        self.epoch
+    }
+    pub fn report(&self) -> ReportId {
+        self.report
+    }
 }
 pub fn heartbeat_message(grid: ServiceId, handle: &SessionHandle, sequence: u64) -> Vec<u8> {
     let mut out = b"LOXI-GRID-HEARTBEAT\0\x01".to_vec();
@@ -181,6 +187,7 @@ pub fn heartbeat_message(grid: ServiceId, handle: &SessionHandle, sequence: u64)
 struct Session {
     handle: SessionHandle,
     announcement: WorkerAnnouncement,
+    original_observation: GridObservation,
     observation: GridObservation,
     key: Digest,
     sequence: u64,
@@ -221,6 +228,85 @@ pub trait Transport {
     /// Any error or uncertain outcome is conservatively treated as unknown.
     fn enqueue(&mut self, assignment: Assignment<'_>) -> std::result::Result<(), ()>;
 }
+/// Privileged read authorization scope, not a credential or wire envelope.
+/// The gate must authenticate the actual caller and exact session independently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadScope {
+    WorkerIdle(SessionHandle),
+    WorkerHeld(LeaseCorrelation),
+    WorkerSettlement(LeaseCorrelation),
+    Owner {
+        key: IdempotencyKey,
+        semantic_digest: Digest,
+        session: Digest,
+    },
+}
+/// Private commitment of the exact durable snapshot, under the Grid lock.
+/// A checksum is not an independent anti-rollback anchor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadCheckpoint {
+    pub grid: ServiceId,
+    pub registry_revision: u64,
+    pub snapshot: Digest,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadTime {
+    pub observed_ms: u64,
+    pub expires_ms: u64,
+}
+pub trait ReadAccess {
+    /// Authenticate current scope, revocation and independent current durable
+    /// custody (including continuity across restart) and sample independent UTC.
+    /// Do not echo the supplied checkpoint or use the Grid clock as evidence.
+    fn revalidate(&mut self, scope: &ReadScope, checkpoint: &ReadCheckpoint) -> Result<ReadTime>;
+}
+/// Mandatory privileged integration. Serialize current caller/session and
+/// independent custody authority through the entire callback. No default
+/// implementation, no reusable permit, no actual transport or physical gate.
+pub trait ReadAuthority {
+    fn with_read(
+        &mut self,
+        scope: &ReadScope,
+        operation: impl FnOnce(&mut dyn ReadAccess) -> Result<()>,
+    ) -> Result<()>;
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerObservation {
+    pub inventory: ResourceInventory,
+    pub announcement: WorkerAnnouncement,
+    /// Exact original registration Idle frame, not a new assertion of Idle.
+    pub original: GridObservation,
+    pub current: GridObservation,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldObservation {
+    pub registration: WorkerObservation,
+    /// Exact original signed-admission observation; distinct from registration.
+    pub original_idle: GridObservation,
+    pub hold: Hold,
+    pub intent: DispatchIntent,
+    pub owner_session: Digest,
+    pub owner_expires_ms: u64,
+    pub policy: DomainPolicy,
+    pub profile: ProfileIdentity,
+    pub offer: Offer,
+    pub runtime_deadline_ms: u64,
+    pub now_ms: u64,
+    pub confirmed_through_ms: u64,
+    pub revocation: RevocationFreshness,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettlementReadback {
+    pub proof: ReleaseProof,
+    pub receipt: SettlementReceipt,
+}
+/// Historical status only, never an AdmissionOutcome::Held or dispatch right.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerReadback {
+    pub entry: JournalEntry,
+    pub correlation: Option<LeaseCorrelation>,
+    pub settlement: Option<SettlementReadback>,
+}
 /// Single-writer in-process infrastructure service. Wrap in a mutex if used by
 /// multiple threads; do not release the lock across dispatch or registry updates.
 /// Network framing/worker adapter are separate future boundaries.
@@ -237,6 +323,328 @@ pub struct Grid<C: Clock> {
     live: BTreeMap<LeaseId, Live>,
 }
 impl<C: Clock> Grid<C> {
+    fn read_checkpoint(&mut self) -> Result<ReadCheckpoint> {
+        let snapshot = match self.store.current_commitment() {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                // Never resume effects from a process whose exact durable
+                // snapshot was missing, different or ambiguous.
+                self.store.poison();
+                return Err(e);
+            }
+        };
+        Ok(ReadCheckpoint {
+            grid: self.registry.grid,
+            registry_revision: self.registry.revision,
+            snapshot,
+        })
+    }
+    fn check_read_time(sample: ReadTime, floor: u64, now: u64) -> Result<()> {
+        if sample.observed_ms < floor
+            || sample.observed_ms > now
+            || now >= sample.expires_ms
+            || sample.expires_ms.saturating_sub(sample.observed_ms) > 60_000
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+    fn guarded_read<T>(
+        &mut self,
+        scope: &ReadScope,
+        authority: &mut impl ReadAuthority,
+        read: impl Fn(&Self, u64) -> Result<T>,
+    ) -> Result<T> {
+        let checkpoint = self.read_checkpoint()?;
+        let floor = self.trusted_now()?;
+        let mono_floor = self.last_mono;
+        let mut captured = None;
+        let gate_result = authority.with_read(scope, |access| {
+            let first = access.revalidate(scope, &checkpoint)?;
+            if self.read_checkpoint()? != checkpoint {
+                return Err(Error::Corrupt);
+            }
+            let now = self.trusted_now()?;
+            Self::check_read_time(first, floor, now)?;
+            // Validate the exact private selection before the second gate.
+            read(self, now)?;
+            let second_floor = self.trusted_now()?;
+            let second_mono_floor = self.last_mono;
+            Self::check_read_time(first, floor, second_floor)?;
+            let second = access.revalidate(scope, &checkpoint)?;
+            if self.read_checkpoint()? != checkpoint {
+                return Err(Error::Corrupt);
+            }
+            let now = self.trusted_now()?;
+            Self::check_read_time(first, floor, now)?;
+            Self::check_read_time(second, second_floor, now)?;
+            if self.last_mono - mono_floor >= first.expires_ms - first.observed_ms
+                || self.last_mono - second_mono_floor >= second.expires_ms - second.observed_ms
+            {
+                return Err(Error::Stale);
+            }
+            captured = Some((
+                first,
+                second,
+                second_floor,
+                second_mono_floor,
+                read(self, now)?,
+            ));
+            Ok(())
+        });
+        // Authorization failure or an omitted callback cannot excuse a loss
+        // of durable custody. Check before propagating any gate result or
+        // sampling time (which could itself persist a trust closure).
+        let after_gate = self.read_checkpoint()?;
+        gate_result?;
+        let (first, second, second_floor, second_mono_floor, value) =
+            captured.ok_or(Error::Unauthorized)?;
+        if after_gate != checkpoint {
+            return Err(Error::Corrupt);
+        }
+        let now = self.trusted_now()?;
+        Self::check_read_time(first, floor, now)?;
+        Self::check_read_time(second, second_floor, now)?;
+        if self.last_mono - mono_floor >= first.expires_ms - first.observed_ms
+            || self.last_mono - second_mono_floor >= second.expires_ms - second.observed_ms
+        {
+            return Err(Error::Stale);
+        }
+        // Recheck local deadlines after the outer gate. Only return the
+        // actual value materialized within the authorized callback.
+        read(self, now)?;
+        Ok(value)
+    }
+    fn observation_session(
+        &self,
+        handle: &SessionHandle,
+        now: u64,
+    ) -> Result<(&Session, &WorkerPolicy)> {
+        let s = self
+            .sessions
+            .get(&handle.worker)
+            .ok_or(Error::Unauthorized)?;
+        let w = self
+            .registry
+            .workers
+            .get(&handle.worker)
+            .ok_or(Error::Unauthorized)?;
+        if &s.handle != handle
+            || s.key != PublicKey::Ed25519(w.worker_key).fingerprint()
+            || s.observation.inventory_digest != digest(&w.inventory)?
+            || s.observation.announcement_digest != digest(&s.announcement)?
+            || w.domains.is_empty()
+            || !s
+                .announcement
+                .declared_profiles
+                .0
+                .iter()
+                .all(|p| w.profiles.contains(p))
+            || !s.announcement.declared_capabilities.0.iter().all(|cap| {
+                w.domains.contains(&cap.domain)
+                    && self
+                        .registry
+                        .policies
+                        .get(&cap.domain)
+                        .is_some_and(|p| p.capabilities.0.contains(cap))
+            })
+        {
+            return Err(Error::Unauthorized);
+        }
+        w.inventory.validity.live(now, 0)?;
+        for domain in &w.domains {
+            let policy = self.registry.policy(domain)?;
+            s.observation.live(
+                now,
+                policy.freshness.report_ttl_ms,
+                policy.freshness.heartbeat_ttl_ms,
+            )?;
+        }
+        Ok((s, w))
+    }
+    fn worker_view(
+        s: &Session,
+        w: &WorkerPolicy,
+        availability: Availability,
+        now: u64,
+    ) -> WorkerObservation {
+        let mut current = s.observation.clone();
+        current.availability = availability;
+        current.observed_ms = now;
+        WorkerObservation {
+            inventory: w.inventory.clone(),
+            announcement: s.announcement.clone(),
+            original: s.original_observation.clone(),
+            current,
+        }
+    }
+    /// Exact original registration and current Idle observation. No reservation.
+    /// Conservatively refuse Idle if any advertised claim overlaps an active hold.
+    pub fn observe_idle(
+        &mut self,
+        handle: &SessionHandle,
+        authority: &mut impl ReadAuthority,
+    ) -> Result<WorkerObservation> {
+        self.guarded_read(
+            &ReadScope::WorkerIdle(handle.clone()),
+            authority,
+            |grid, now| {
+                let (s, w) = grid.observation_session(handle, now)?;
+                if !w.claims.iter().any(|claim| {
+                    claim
+                        .slices
+                        .0
+                        .iter()
+                        .all(|slice| s.announcement.declared_resources.0.contains(slice))
+                }) || w
+                    .claims
+                    .iter()
+                    .any(|claim| grid.store.state.overlap(handle.worker, claim, None))
+                {
+                    return Err(Error::Busy);
+                }
+                Ok(Self::worker_view(s, w, Availability::Idle, now))
+            },
+        )
+    }
+    /// Current exact dispatched/intent-held evidence. No recovery-only or
+    /// quarantined row may become a live observation; F2 must revalidate at
+    /// the actual invocation boundary, not reuse this detached read.
+    pub fn observe_held(
+        &mut self,
+        handle: &SessionHandle,
+        expected: &LeaseCorrelation,
+        authority: &mut impl ReadAuthority,
+    ) -> Result<HeldObservation> {
+        self.guarded_read(
+            &ReadScope::WorkerHeld(expected.clone()),
+            authority,
+            |grid, now| {
+                let (s, w) = grid.observation_session(handle, now)?;
+                let row = grid.proof_row(expected)?;
+                let hold = row.active().ok_or(Error::Unauthorized)?;
+                if hold.worker != handle.worker
+                    || hold.epoch != handle.epoch
+                    || hold.report != handle.report
+                    || hold.connection != handle.connection
+                    || row.worker_key != Some(s.key)
+                    || !matches!(
+                        row.entry.state,
+                        TaskState::DispatchIntent | TaskState::Dispatched
+                    )
+                {
+                    return Err(Error::Unauthorized);
+                }
+                let live = grid.live.get(&hold.lease).ok_or(Error::Stale)?;
+                grid.bound_hold(hold, live, now)?;
+                let intent = row.intent.as_ref().ok_or(Error::Unauthorized)?;
+                intent.bind(hold, &live.admission.body, now)?;
+                let runtime_deadline_ms = row.runtime_deadline_ms.ok_or(Error::Corrupt)?;
+                if now >= runtime_deadline_ms
+                    || live.monotonic_deadline.is_none_or(|d| grid.last_mono >= d)
+                    || row.owner_session != live.grant.body.session
+                {
+                    return Err(Error::Stale);
+                }
+                let profile = grid.profile(&live.task, now)?;
+                let owner_expires_ms = grid.registry.owner(&live.task, &live.grant, now)?;
+                Ok(HeldObservation {
+                    registration: Self::worker_view(s, w, Availability::Held, now),
+                    original_idle: live.observation.clone(),
+                    hold: hold.clone(),
+                    intent: intent.clone(),
+                    owner_session: row.owner_session,
+                    owner_expires_ms,
+                    policy: grid.registry.policy(&hold.key.domain)?.clone(),
+                    profile: profile.profile.clone(),
+                    offer: profile.offer.clone(),
+                    runtime_deadline_ms,
+                    now_ms: now,
+                    confirmed_through_ms: grid.registry.confirmed_through_ms,
+                    revocation: grid.registry.revocation,
+                })
+            },
+        )
+    }
+    fn original_settlement(row: &Row) -> Result<Option<SettlementReadback>> {
+        match (&row.receipt, &row.proof) {
+            (None, None) => Ok(None),
+            (Some(receipt), Some(proof)) => {
+                receipt.matches_proof(proof)?;
+                proof.matches_hold(row.hold.as_ref().ok_or(Error::Corrupt)?)?;
+                Ok(Some(SettlementReadback {
+                    proof: proof.clone(),
+                    receipt: receipt.clone(),
+                }))
+            }
+            _ => Err(Error::Corrupt),
+        }
+    }
+    /// Lost-admit/status lookup for the exact original authenticated owner
+    /// session and semantic request. None means no observed row, never proof
+    /// of no enqueue or permission to retry. No nonce or capacity is consumed.
+    pub fn read_owner(
+        &mut self,
+        task: &TaskRequest,
+        grant: &SignedOwnerGrant,
+        authority: &mut impl ReadAuthority,
+    ) -> Result<Option<OwnerReadback>> {
+        let scope = ReadScope::Owner {
+            key: task.key.clone(),
+            semantic_digest: task.semantic_digest()?,
+            session: grant.body.session,
+        };
+        self.guarded_read(&scope, authority, |grid, now| {
+            grid.registry.owner(task, grant, now)?;
+            let Some(row) = grid.store.state.row(&task.key) else {
+                return Ok(None);
+            };
+            if row.owner_session != grant.body.session {
+                return Err(Error::Unauthorized);
+            }
+            if row.entry.semantic_digest != task.semantic_digest()? {
+                return Err(Error::Conflict);
+            }
+            Ok(Some(OwnerReadback {
+                entry: row.entry.clone(),
+                correlation: row
+                    .hold
+                    .as_ref()
+                    .map(LeaseCorrelation::from_hold)
+                    .transpose()?,
+                settlement: Self::original_settlement(row)?,
+            }))
+        })
+    }
+    /// Historical worker-scoped readback, even after the original connection
+    /// expires/reopens. Requires independently authenticated original session
+    /// custody and current original worker key. Not a live registration.
+    pub fn read_worker_settlement(
+        &mut self,
+        expected: &LeaseCorrelation,
+        authority: &mut impl ReadAuthority,
+    ) -> Result<Option<SettlementReadback>> {
+        self.guarded_read(
+            &ReadScope::WorkerSettlement(expected.clone()),
+            authority,
+            |grid, _| {
+                let row = grid.proof_row(expected)?;
+                let worker = grid
+                    .registry
+                    .workers
+                    .get(&expected.worker)
+                    .ok_or(Error::Unauthorized)?;
+                if row.worker_key != Some(PublicKey::Ed25519(worker.worker_key).fingerprint()) {
+                    return Err(Error::Unauthorized);
+                }
+                if !worker.domains.contains(&expected.key.domain) {
+                    return Err(Error::Unauthorized);
+                }
+                grid.registry.policy(&expected.key.domain)?;
+                Self::original_settlement(row)
+            },
+        )
+    }
     pub fn create(path: &Path, registry: Registry, clock: C) -> Result<Self> {
         let now = clock.now_ms()?;
         let mono = clock.monotonic_ms()?;
@@ -618,6 +1026,7 @@ impl<C: Clock> Grid<C> {
         let session = Session {
             handle: handle.clone(),
             announcement,
+            original_observation: observation.clone(),
             observation,
             key: PublicKey::Ed25519(w.worker_key).fingerprint(),
             sequence: 0,
@@ -1033,9 +1442,11 @@ impl<C: Clock> Grid<C> {
                     lease: None,
                     revision: 1,
                 },
+                owner_session: grant.body.session,
                 hold: None,
                 intent: None,
                 receipt: None,
+                proof: None,
                 worker_key: None,
                 runtime_deadline_ms: None,
                 enqueued: false,
@@ -1073,9 +1484,11 @@ impl<C: Clock> Grid<C> {
                 lease: Some(a.lease),
                 revision: 1,
             },
+            owner_session: grant.body.session,
             hold: Some(hold.clone()),
             intent: None,
             receipt: None,
+            proof: None,
             worker_key: Some(worker_key),
             runtime_deadline_ms: Some(a.dispatch_deadline_ms),
             enqueued: false,
@@ -1519,6 +1932,9 @@ impl<C: Clock> Grid<C> {
         proof.matches_hold(hold)?;
         if let Some(receipt) = &row.receipt {
             receipt.matches_proof(&proof)?;
+            if row.proof.as_ref() != Some(&proof) {
+                return Err(Error::Conflict);
+            }
             let receipt = receipt.clone();
             if self.trusted_now()? >= deadline {
                 return Err(Error::Stale);
@@ -1558,6 +1974,7 @@ impl<C: Clock> Grid<C> {
         };
         r.entry.revision = plus(r.entry.revision, 1)?;
         r.receipt = Some(receipt.clone());
+        r.proof = Some(proof);
         // Atomic receipt plus release (receipt presence removes the hold from active set).
         let lease = hold.lease;
         self.commit_live(next, deadline)?;
