@@ -17,9 +17,11 @@ pub(crate) const MAX_NONCES: usize = 16384;
 #[derive(Clone)]
 pub(crate) struct Row {
     pub entry: JournalEntry,
+    pub owner_session: Digest,
     pub hold: Option<Hold>,
     pub intent: Option<DispatchIntent>,
     pub receipt: Option<SettlementReceipt>,
+    pub proof: Option<ReleaseProof>,
     pub worker_key: Option<Digest>,
     pub runtime_deadline_ms: Option<u64>,
     pub enqueued: bool,
@@ -45,12 +47,37 @@ pub(crate) struct State {
 #[serde(deny_unknown_fields)]
 struct DiskRow {
     entry: Vec<u8>,
+    owner_session: [u8; 32],
     hold: Option<Vec<u8>>,
     intent: Option<Vec<u8>>,
     receipt: Option<Vec<u8>>,
+    proof: Option<DiskProof>,
     worker_key: Option<[u8; 32]>,
     runtime_deadline_ms: Option<u64>,
     enqueued: bool,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum DiskProof {
+    Ack(Vec<u8>),
+    Recovery(Vec<u8>),
+    NeverDispatched(Vec<u8>),
+}
+impl DiskProof {
+    fn from_proof(p: &ReleaseProof) -> Result<Self> {
+        Ok(match p {
+            ReleaseProof::Ack(a) => Self::Ack(encode(a)?),
+            ReleaseProof::Recovery(r) => Self::Recovery(encode(r)?),
+            ReleaseProof::NeverDispatched(n) => Self::NeverDispatched(encode(n)?),
+        })
+    }
+    fn decode(&self) -> Result<ReleaseProof> {
+        Ok(match self {
+            Self::Ack(b) => ReleaseProof::Ack(decode(b)?),
+            Self::Recovery(b) => ReleaseProof::Recovery(decode(b)?),
+            Self::NeverDispatched(b) => ReleaseProof::NeverDispatched(decode(b)?),
+        })
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,10 +169,14 @@ impl State {
         let mut keys = BTreeSet::new();
         let mut fences = BTreeSet::new();
         let mut leases = BTreeSet::new();
+        let mut receipts = BTreeSet::new();
         let mut active: Vec<&Hold> = vec![];
         for r in &self.rows {
             r.entry.validate()?;
-            if !keys.insert(encode(&r.entry.key)?) {
+            if !keys.insert(encode(&r.entry.key)?)
+                || r.owner_session.0 == [0; 32]
+                || r.receipt.is_some() != r.proof.is_some()
+            {
                 return Err(Error::Corrupt);
             }
             match &r.hold {
@@ -160,7 +191,7 @@ impl State {
                         || !self.leases.contains(&h.lease)
                         || Some(h.grid) != self.grid
                         || r.worker_key.is_none()
-                        || r.runtime_deadline_ms.is_none()
+                        || r.runtime_deadline_ms.is_none_or(|deadline| deadline == 0)
                     {
                         return Err(Error::Corrupt);
                     }
@@ -173,6 +204,8 @@ impl State {
                             || i.fence != h.fence
                             || i.admission_digest != h.admission_digest
                             || i.hold_digest != digest(&original)?
+                            || r.runtime_deadline_ms
+                                .is_some_and(|deadline| deadline > i.dispatch_deadline_ms)
                         {
                             return Err(Error::Corrupt);
                         }
@@ -190,7 +223,31 @@ impl State {
                     }
                     if let Some(receipt) = &r.receipt {
                         receipt.validate()?;
+                        let proof = r.proof.as_ref().ok_or(Error::Corrupt)?;
+                        proof.matches_hold(h)?;
+                        receipt.matches_proof(proof)?;
+                        let state = match proof {
+                            ReleaseProof::Ack(a) => {
+                                if r.intent.is_none() {
+                                    return Err(Error::Corrupt);
+                                }
+                                match a.terminal {
+                                    TerminalState::Completed => TaskState::Completed,
+                                    TerminalState::Partial => TaskState::Partial,
+                                    TerminalState::Failed => TaskState::Failed,
+                                    TerminalState::Cancelled => TaskState::Cancelled,
+                                }
+                            }
+                            ReleaseProof::Recovery(_) => TaskState::Unknown,
+                            ReleaseProof::NeverDispatched(n) => {
+                                n.bind(h, r.intent.as_ref())?;
+                                TaskState::Cancelled
+                            }
+                        };
                         if receipt.correlation != LeaseCorrelation::from_hold(h)?
+                            || receipt.settled_ms > self.last_ms
+                            || !receipts.insert(receipt.receipt)
+                            || r.entry.state != state
                             || !matches!(
                                 r.entry.state,
                                 TaskState::Completed
@@ -252,16 +309,18 @@ impl State {
         for r in &self.rows {
             rows.push(DiskRow {
                 entry: encode(&r.entry)?,
+                owner_session: r.owner_session.0,
                 hold: r.hold.as_ref().map(encode).transpose()?,
                 intent: r.intent.as_ref().map(encode).transpose()?,
                 receipt: r.receipt.as_ref().map(encode).transpose()?,
+                proof: r.proof.as_ref().map(DiskProof::from_proof).transpose()?,
                 worker_key: r.worker_key.map(|x| x.0),
                 runtime_deadline_ms: r.runtime_deadline_ms,
                 enqueued: r.enqueued,
             });
         }
         let disk = Disk {
-            version: 1,
+            version: 2,
             revision: self.revision,
             watermark: self.watermark,
             grid: self.grid.map(|v| v.0),
@@ -283,7 +342,7 @@ impl State {
                 .filter(|r| r.active().is_some())
                 .try_fold(0usize, |n, r| {
                     n.checked_add(
-                        4 * MAX_FRAME_BYTES * (1 + usize::from(r.intent.is_none())) + 1024,
+                        4 * MAX_FRAME_BYTES * (2 + usize::from(r.intent.is_none())) + 1024,
                     )
                     .ok_or(Error::Limit)
                 })?;
@@ -303,7 +362,7 @@ impl State {
             return Err(Error::Corrupt);
         }
         let d: Disk = serde_json::from_slice(body).map_err(|_| Error::Corrupt)?;
-        if d.version != 1
+        if d.version != 2
             || d.rows.len() > MAX_ROWS
             || d.nonces.len() > MAX_NONCES
             || d.leases.len() > MAX_NONCES
@@ -326,9 +385,11 @@ impl State {
         for r in d.rows {
             rows.push(Row {
                 entry: decode(&r.entry)?,
+                owner_session: Digest(r.owner_session),
                 hold: r.hold.as_deref().map(decode).transpose()?,
                 intent: r.intent.as_deref().map(decode).transpose()?,
                 receipt: r.receipt.as_deref().map(decode).transpose()?,
+                proof: r.proof.as_ref().map(DiskProof::decode).transpose()?,
                 worker_key: r.worker_key.map(Digest),
                 runtime_deadline_ms: r.runtime_deadline_ms,
                 enqueued: r.enqueued,
@@ -363,6 +424,37 @@ pub(crate) struct Prepared {
     bytes: Vec<u8>,
 }
 impl Store {
+    fn read_bytes(&self) -> Result<Vec<u8>> {
+        match std::fs::symlink_metadata(self.dir.join("pending.v1")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => return Err(Error::Corrupt),
+        }
+        let path = self.dir.join("state.v1");
+        if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
+            return Err(Error::Corrupt);
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take((MAX_STORE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_STORE_BYTES {
+            return Err(Error::Corrupt);
+        }
+        Ok(bytes)
+    }
+    /// Compare the current exact disk bytes to in-memory durable state.
+    /// The external read authority must independently verify continuity;
+    /// this commitment alone cannot detect a rollback across restart.
+    pub fn current_commitment(&self) -> Result<Digest> {
+        self.check()?;
+        let expected = self.state.to_bytes()?;
+        let actual = self.read_bytes()?;
+        if actual != expected {
+            return Err(Error::Corrupt);
+        }
+        Ok(Digest(Sha256::digest(&actual).into()))
+    }
     fn lock(dir: &Path, create: bool) -> Result<File> {
         if !dir.is_dir() || std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
             return Err(Error::Invalid);
@@ -455,6 +547,9 @@ impl Store {
             file.sync_all()?;
             std::fs::rename(tmp, self.dir.join("state.v1"))?;
             File::open(&self.dir)?.sync_all()?;
+            if self.read_bytes()? != bytes {
+                return Err(Error::Corrupt);
+            }
             Ok(())
         })();
         if result.is_err() {

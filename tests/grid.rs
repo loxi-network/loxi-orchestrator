@@ -1,6 +1,7 @@
 use ed25519_dalek::{Signer, SigningKey};
 use loxi_core::*;
 use loxi_orchestrator::{Error as GridError, Result as GridResult, *};
+use sha2::{Digest as _, Sha256};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -404,6 +405,945 @@ fn ack_signatures(n: u8, ack: &TerminalAck) -> ([u8; 64], [u8; 64]) {
             .sign(&control_message(ControlRole::SupervisorAck, GRID, ack).unwrap())
             .to_bytes(),
     )
+}
+// F1 synthetic independent scope, checkpoint and time authority. The test
+// supplies a previously observed exact checkpoint and independent time, not
+// a caller-provided value echoed from revalidate. Not a production anchor.
+struct ReadGate {
+    scope: ReadScope,
+    checkpoint: ReadCheckpoint,
+    time: ReadTime,
+    second_time: Option<ReadTime>,
+    calls: usize,
+    deny_second: bool,
+    omit: bool,
+    deny_after: bool,
+    after_clock: Option<(ManualClock, u64)>,
+    after_mono: Option<(ManualClock, u64)>,
+}
+impl ReadGate {
+    fn new(path: &Path, revision: u64, scope: ReadScope, utc: u64) -> Self {
+        Self {
+            scope,
+            checkpoint: ReadCheckpoint {
+                grid: GRID,
+                registry_revision: revision,
+                snapshot: Digest(
+                    Sha256::digest(std::fs::read(path.join("state.v1")).unwrap()).into(),
+                ),
+            },
+            time: ReadTime {
+                observed_ms: utc,
+                expires_ms: utc + 50,
+            },
+            second_time: None,
+            calls: 0,
+            deny_second: false,
+            omit: false,
+            deny_after: false,
+            after_clock: None,
+            after_mono: None,
+        }
+    }
+}
+impl ReadAccess for ReadGate {
+    fn revalidate(
+        &mut self,
+        scope: &ReadScope,
+        checkpoint: &ReadCheckpoint,
+    ) -> GridResult<ReadTime> {
+        self.calls += 1;
+        if scope != &self.scope
+            || checkpoint != &self.checkpoint
+            || (self.deny_second && self.calls == 2)
+        {
+            return Err(GridError::Unauthorized);
+        }
+        Ok(if self.calls == 2 {
+            self.second_time.unwrap_or(self.time)
+        } else {
+            self.time
+        })
+    }
+}
+impl ReadAuthority for ReadGate {
+    fn with_read(
+        &mut self,
+        scope: &ReadScope,
+        op: impl FnOnce(&mut dyn ReadAccess) -> GridResult<()>,
+    ) -> GridResult<()> {
+        if scope != &self.scope {
+            return Err(GridError::Unauthorized);
+        }
+        if self.omit {
+            return Ok(());
+        }
+        op(self)?;
+        if let Some((clock, time)) = &self.after_clock {
+            clock.set(*time);
+        }
+        if let Some((clock, time)) = &self.after_mono {
+            clock.mono.set(*time);
+        }
+        if self.deny_after {
+            return Err(GridError::Unauthorized);
+        }
+        Ok(())
+    }
+}
+fn owner_scope(t: &TaskRequest, grant: &SignedOwnerGrant) -> ReadScope {
+    ReadScope::Owner {
+        key: t.key.clone(),
+        semantic_digest: t.semantic_digest().unwrap(),
+        session: grant.body.session,
+    }
+}
+
+#[test]
+fn f1_exact_idle_and_held_observation_no_reservation_or_replay() {
+    let t = Temp::new();
+    let r = registry();
+    let c = ManualClock::new();
+    let mut g = create(&t.store(), &r, &c);
+    let h8 = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let h9 = register(&mut g, &r.workers[&worker_id(9)], 9, 41, false, true);
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(h8.clone()), NOW);
+    let before = std::fs::read(t.store().join("state.v1")).unwrap();
+    let initial = g.observe_idle(&h8, &mut gate).unwrap();
+    assert_eq!(initial.original, initial.current);
+    assert_eq!(initial.original.availability, Availability::Idle);
+    assert_eq!(initial.original.connection, h8.connection());
+    assert_eq!(initial.original.epoch, h8.epoch());
+    assert_eq!(initial.original.report, h8.report());
+    assert_eq!(initial.inventory, r.workers[&worker_id(8)].inventory);
+    assert_eq!(gate.calls, 2);
+    assert!(g.observe_idle(&h9, &mut gate).is_err());
+    assert_eq!(std::fs::read(t.store().join("state.v1")).unwrap(), before);
+    c.set(NOW + 20);
+    g.heartbeat(
+        &h8,
+        1,
+        &key(8).sign(&heartbeat_message(GRID, &h8, 1)).to_bytes(),
+    )
+    .unwrap();
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(h8.clone()), NOW + 20);
+    let updated = g.observe_idle(&h8, &mut gate).unwrap();
+    assert_eq!(updated.original, initial.original);
+    assert_eq!(updated.current.heartbeat_ms, NOW + 20);
+    let a = task("domain-a", 1);
+    let ga = signed_grant(&a, 1);
+    let pa = propose(&mut g, &a, &ga);
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    let corr = LeaseCorrelation::from_hold(&hold).unwrap();
+    let mut idle = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(h9.clone()), NOW + 20);
+    assert!(matches!(
+        g.observe_idle(&h9, &mut idle),
+        Err(GridError::Busy)
+    ));
+    let mut live = ReadGate::new(&t.store(), 1, ReadScope::WorkerHeld(corr.clone()), NOW + 20);
+    assert!(
+        g.observe_held(&h8, &corr, &mut live).is_err(),
+        "hold without original intent"
+    );
+    let mut tr = SimTransport::default();
+    g.dispatch_once(&a, &ga, &mut tr).unwrap();
+    let mut live = ReadGate::new(&t.store(), 1, ReadScope::WorkerHeld(corr.clone()), NOW + 20);
+    let before = std::fs::read(t.store().join("state.v1")).unwrap();
+    let view = g.observe_held(&h8, &corr, &mut live).unwrap();
+    assert_eq!(view.registration.original, initial.original);
+    assert_eq!(view.registration.current.availability, Availability::Held);
+    assert_eq!(view.original_idle, updated.current);
+    assert_eq!(
+        digest(&view.original_idle).unwrap(),
+        pa.body.observation_digest
+    );
+    assert_eq!(view.hold, hold);
+    assert_eq!(view.intent, tr.intent.unwrap());
+    assert_eq!(view.owner_session, ga.body.session);
+    assert_eq!(
+        view.runtime_deadline_ms,
+        NOW + 20 + a.requirement.policy.max_runtime_ms
+    );
+    assert!(g.observe_held(&h9, &corr, &mut live).is_err());
+    let mut wrong = corr.clone();
+    wrong.fence += 1;
+    let mut bad = ReadGate::new(
+        &t.store(),
+        1,
+        ReadScope::WorkerHeld(wrong.clone()),
+        NOW + 20,
+    );
+    assert!(g.observe_held(&h8, &wrong, &mut bad).is_err());
+    wrong = corr.clone();
+    wrong.report = ReportId([99; 16]);
+    let mut bad = ReadGate::new(
+        &t.store(),
+        1,
+        ReadScope::WorkerHeld(wrong.clone()),
+        NOW + 20,
+    );
+    assert!(g.observe_held(&h8, &wrong, &mut bad).is_err());
+    assert_eq!(std::fs::read(t.store().join("state.v1")).unwrap(), before);
+    assert!(g
+        .dispatch_once(&a, &ga, &mut SimTransport::default())
+        .is_err());
+    g.cancel(&a, &ga).unwrap();
+    let mut live = ReadGate::new(&t.store(), 1, ReadScope::WorkerHeld(corr.clone()), NOW + 20);
+    assert!(g.observe_held(&h8, &corr, &mut live).is_err());
+    assert!(!g.cancellation_requests().unwrap().is_empty());
+}
+
+#[test]
+fn f1_owner_lost_admit_is_exact_session_and_nonmutating() {
+    let t = Temp::new();
+    let mut r = registry();
+    r.owners.push(OwnerSession {
+        owner: owner(),
+        session: d(18),
+        expires_ms: 50_000,
+    });
+    let mut foreign = owner();
+    foreign.subject = OwnerId([98; 16]);
+    r.owners.push(OwnerSession {
+        owner: foreign.clone(),
+        session: d(19),
+        expires_ms: 50_000,
+    });
+    let c = ManualClock::new();
+    let mut g = create(&t.store(), &r, &c);
+    register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let a = task("domain-a", 1);
+    let ga = signed_grant(&a, 1);
+    let mut gate = ReadGate::new(&t.store(), 1, owner_scope(&a, &ga), NOW);
+    assert!(g.read_owner(&a, &ga, &mut gate).unwrap().is_none());
+    let pa = propose(&mut g, &a, &ga);
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    let before = std::fs::read(t.store().join("state.v1")).unwrap();
+    let mut gate = ReadGate::new(&t.store(), 1, owner_scope(&a, &ga), NOW);
+    let v = g.read_owner(&a, &ga, &mut gate).unwrap().unwrap();
+    assert_eq!(v.entry.state, TaskState::Held);
+    assert_eq!(
+        v.correlation,
+        Some(LeaseCorrelation::from_hold(&hold).unwrap())
+    );
+    assert!(v.settlement.is_none());
+    assert_eq!(g.read_owner(&a, &ga, &mut gate).unwrap().unwrap(), v);
+    let mut invalid = ga.clone();
+    invalid.signature = loxi_core::Signature(List(vec![0; 64]));
+    assert!(g.read_owner(&a, &invalid, &mut gate).is_err());
+    let mut new_session = signed_grant(&a, 2);
+    new_session.body.session = d(18);
+    new_session.signature = sign(&new_session.body);
+    let mut wrong = ReadGate::new(&t.store(), 1, owner_scope(&a, &new_session), NOW);
+    assert!(g.read_owner(&a, &new_session, &mut wrong).is_err());
+    let mut other = a.clone();
+    other.key.owner = foreign;
+    let mut other_grant = signed_grant(&other, 3);
+    other_grant.body.session = d(19);
+    other_grant.signature = sign(&other_grant.body);
+    let mut foreign_gate = ReadGate::new(&t.store(), 1, owner_scope(&other, &other_grant), NOW);
+    assert!(g.read_owner(&a, &ga, &mut foreign_gate).is_err());
+    assert!(g
+        .read_owner(&other, &other_grant, &mut foreign_gate)
+        .unwrap()
+        .is_none());
+    let mut changed = a.clone();
+    changed.requirement.inputs.0[0].content = d(98);
+    let changed_grant = signed_grant(&changed, 4);
+    let mut wrong = ReadGate::new(&t.store(), 1, owner_scope(&changed, &changed_grant), NOW);
+    assert!(matches!(
+        g.read_owner(&changed, &changed_grant, &mut wrong),
+        Err(GridError::Conflict)
+    ));
+    assert_eq!(std::fs::read(t.store().join("state.v1")).unwrap(), before);
+    assert_eq!(
+        g.admit(&a, &ga, &pa).unwrap(),
+        AdmissionOutcome::CredentialReplay
+    );
+    let fresh = signed_grant(&a, 5);
+    assert_eq!(g.read_owner(&a, &fresh, &mut gate).unwrap(), Some(v));
+    assert_eq!(
+        g.consume_existing(&a, &fresh).unwrap(),
+        AdmissionOutcome::Existing
+    );
+    assert_eq!(g.entry(&a, &ga).unwrap().unwrap().state, TaskState::Held);
+}
+
+#[test]
+fn f1_original_ack_and_receipt_readback_survive_reopen_without_release_replay() {
+    let t = Temp::new();
+    let mut r = registry();
+    let c = ManualClock::new();
+    let mut g = create(&t.store(), &r, &c);
+    let handle = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let a = task("domain-a", 1);
+    let ga = signed_grant(&a, 1);
+    let pa = propose(&mut g, &a, &ga);
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    g.dispatch_once(&a, &ga, &mut SimTransport::default())
+        .unwrap();
+    let ack = ack_for(&hold);
+    let (ws, ss) = ack_signatures(8, &ack);
+    let corr = ack.correlation.clone();
+    let mut worker_gate = ReadGate::new(
+        &t.store(),
+        1,
+        ReadScope::WorkerSettlement(corr.clone()),
+        NOW,
+    );
+    assert!(g
+        .read_worker_settlement(&corr, &mut worker_gate)
+        .unwrap()
+        .is_none());
+    let receipt = g.ack(&handle, &ack, &ws, &ss).unwrap();
+    let expected = SettlementReadback {
+        receipt,
+        proof: ReleaseProof::Ack(ack),
+    };
+    let mut worker_gate = ReadGate::new(
+        &t.store(),
+        1,
+        ReadScope::WorkerSettlement(corr.clone()),
+        NOW,
+    );
+    assert_eq!(
+        g.read_worker_settlement(&corr, &mut worker_gate).unwrap(),
+        Some(expected.clone())
+    );
+    let mut owner_gate = ReadGate::new(&t.store(), 1, owner_scope(&a, &ga), NOW);
+    assert_eq!(
+        g.read_owner(&a, &ga, &mut owner_gate)
+            .unwrap()
+            .unwrap()
+            .settlement,
+        Some(expected.clone())
+    );
+    drop(g);
+    r.revision = 2;
+    r.confirmed_through_ms = NOW + 10_000;
+    c.set(NOW + 10_000);
+    let mut g = reopen(&t.store(), r, c.clone(), NOW + 10_000).unwrap();
+    let before = std::fs::read(t.store().join("state.v1")).unwrap();
+    let mut worker_gate = ReadGate::new(
+        &t.store(),
+        2,
+        ReadScope::WorkerSettlement(corr.clone()),
+        NOW + 10_000,
+    );
+    assert_eq!(
+        g.read_worker_settlement(&corr, &mut worker_gate).unwrap(),
+        Some(expected.clone())
+    );
+    let mut owner_gate = ReadGate::new(&t.store(), 2, owner_scope(&a, &ga), NOW + 10_000);
+    assert_eq!(
+        g.read_owner(&a, &ga, &mut owner_gate)
+            .unwrap()
+            .unwrap()
+            .settlement,
+        Some(expected)
+    );
+    let mut live = ReadGate::new(
+        &t.store(),
+        2,
+        ReadScope::WorkerHeld(corr.clone()),
+        NOW + 10_000,
+    );
+    assert!(g.observe_held(&handle, &corr, &mut live).is_err());
+    assert!(g
+        .dispatch_once(&a, &ga, &mut SimTransport::default())
+        .is_err());
+    assert_eq!(std::fs::read(t.store().join("state.v1")).unwrap(), before);
+}
+
+#[test]
+fn f1_no_dispatch_requires_positive_original_proof_and_preserves_uncertainty() {
+    let t = Temp::new();
+    let r = registry();
+    let c = ManualClock::new();
+    let mut g = create(&t.store(), &r, &c);
+    register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let a = task("domain-a", 1);
+    let ga = signed_grant(&a, 1);
+    let pa = propose(&mut g, &a, &ga);
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    let corr = LeaseCorrelation::from_hold(&hold).unwrap();
+    g.cancel(&a, &ga).unwrap();
+    let mut gate = ReadGate::new(
+        &t.store(),
+        1,
+        ReadScope::WorkerSettlement(corr.clone()),
+        NOW,
+    );
+    assert!(g
+        .read_worker_settlement(&corr, &mut gate)
+        .unwrap()
+        .is_none());
+    assert_eq!(g.cancellation_requests().unwrap(), vec![corr.clone()]);
+    let proof = NoDispatchProof {
+        correlation: corr.clone(),
+        intent_digest: None,
+        evidence: EvidenceKind::NeverEnqueued,
+        evidence_digest: d(80),
+    };
+    assert!(g.never_enqueued(&proof, &[0; 64]).is_err());
+    assert!(g
+        .read_worker_settlement(&corr, &mut gate)
+        .unwrap()
+        .is_none());
+    let signature = key(30)
+        .sign(&control_message(ControlRole::SupervisorNeverEnqueued, GRID, &proof).unwrap())
+        .to_bytes();
+    let receipt = g.never_enqueued(&proof, &signature).unwrap();
+    let expected = SettlementReadback {
+        receipt,
+        proof: ReleaseProof::NeverDispatched(proof),
+    };
+    let mut gate = ReadGate::new(
+        &t.store(),
+        1,
+        ReadScope::WorkerSettlement(corr.clone()),
+        NOW,
+    );
+    assert_eq!(
+        g.read_worker_settlement(&corr, &mut gate).unwrap(),
+        Some(expected)
+    );
+    assert!(g.cancellation_requests().unwrap().is_empty());
+}
+
+#[test]
+fn f1_denied_or_expired_read_gate_and_monotonic_deadline_fail_closed() {
+    let t = Temp::new();
+    let r = registry();
+    let c = ManualClock::new();
+    let mut g = create(&t.store(), &r, &c);
+    let handle = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(handle.clone()), NOW);
+    gate.omit = true;
+    assert!(g.observe_idle(&handle, &mut gate).is_err());
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(handle.clone()), NOW);
+    gate.deny_second = true;
+    assert!(g.observe_idle(&handle, &mut gate).is_err());
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(handle.clone()), NOW);
+    gate.deny_after = true;
+    assert!(g.observe_idle(&handle, &mut gate).is_err());
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(handle.clone()), NOW);
+    gate.time.observed_ms = NOW - 1;
+    assert!(g.observe_idle(&handle, &mut gate).is_err());
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(handle.clone()), NOW);
+    gate.second_time = Some(ReadTime {
+        observed_ms: NOW,
+        expires_ms: NOW + 10,
+    });
+    gate.after_mono = Some((c.clone(), 10));
+    assert!(g.observe_idle(&handle, &mut gate).is_err());
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(handle.clone()), NOW);
+    gate.after_clock = Some((c.clone(), NOW + 50));
+    assert!(g.observe_idle(&handle, &mut gate).is_err());
+    let a = task("domain-a", 1);
+    let ga = signed_grant(&a, 1);
+    let pa = propose(&mut g, &a, &ga);
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    let corr = LeaseCorrelation::from_hold(&hold).unwrap();
+    g.dispatch_once(&a, &ga, &mut SimTransport::default())
+        .unwrap();
+    let before = std::fs::read(t.store().join("state.v1")).unwrap();
+    c.mono.set(510);
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerHeld(corr.clone()), NOW + 50);
+    assert!(g.observe_held(&handle, &corr, &mut gate).is_err());
+    assert_eq!(std::fs::read(t.store().join("state.v1")).unwrap(), before);
+    g.watchdog().unwrap();
+    assert_eq!(g.cancellation_requests().unwrap(), vec![corr]);
+}
+
+#[test]
+fn f1_readback_detects_in_process_snapshot_replacement_and_poisons() {
+    let t = Temp::new();
+    let r = registry();
+    let c = ManualClock::new();
+    let mut g = create(&t.store(), &r, &c);
+    register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let a = task("domain-a", 1);
+    let ga = signed_grant(&a, 1);
+    let old = std::fs::read(t.store().join("state.v1")).unwrap();
+    let pa = propose(&mut g, &a, &ga);
+    held(g.admit(&a, &ga, &pa).unwrap());
+    let mut gate = ReadGate::new(&t.store(), 1, owner_scope(&a, &ga), NOW);
+    std::fs::write(t.store().join("state.v1"), &old).unwrap();
+    assert!(g.read_owner(&a, &ga, &mut gate).is_err());
+    assert_eq!(gate.calls, 0);
+    assert!(matches!(
+        g.dispatch_once(&a, &ga, &mut SimTransport::default()),
+        Err(GridError::Poisoned)
+    ));
+    assert_eq!(std::fs::read(t.store().join("state.v1")).unwrap(), old);
+}
+
+// An external gate may fail, omit its callback, or suppress a callback error.
+// Simulate an independent durable-state replacement at its return boundary.
+#[derive(Clone, Copy)]
+enum R2GateExit {
+    DeniedAfterCallback,
+    DeniedWithoutCallback,
+    OmittedCallback,
+    SuppressedCallbackError,
+}
+struct R2RollbackGate {
+    access: ReadGate,
+    path: PathBuf,
+    old: Vec<u8>,
+    exit: R2GateExit,
+    clock: ManualClock,
+}
+impl ReadAuthority for R2RollbackGate {
+    fn with_read(
+        &mut self,
+        _: &ReadScope,
+        op: impl FnOnce(&mut dyn ReadAccess) -> GridResult<()>,
+    ) -> GridResult<()> {
+        let result = match self.exit {
+            R2GateExit::DeniedAfterCallback => {
+                op(&mut self.access)?;
+                Err(GridError::Unauthorized)
+            }
+            R2GateExit::DeniedWithoutCallback => Err(GridError::Unauthorized),
+            R2GateExit::OmittedCallback => Ok(()),
+            R2GateExit::SuppressedCallbackError => {
+                self.access.deny_second = true;
+                assert!(matches!(op(&mut self.access), Err(GridError::Unauthorized)));
+                Ok(())
+            }
+        };
+        std::fs::write(&self.path, &self.old).unwrap();
+        // Expiry must not overwrite the rolled-back bytes with a closure.
+        self.clock.set(NOW + 10_000);
+        result
+    }
+}
+
+#[test]
+fn f1_r2_all_outer_gate_exits_check_durable_custody_before_effects() {
+    for exit in [
+        R2GateExit::DeniedAfterCallback,
+        R2GateExit::DeniedWithoutCallback,
+        R2GateExit::OmittedCallback,
+        R2GateExit::SuppressedCallbackError,
+    ] {
+        let t = Temp::new();
+        let r = registry();
+        let c = ManualClock::new();
+        let mut g = create(&t.store(), &r, &c);
+        register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+        let a = task("domain-a", 1);
+        let ga = signed_grant(&a, 1);
+        let path = t.store().join("state.v1");
+        let old = std::fs::read(&path).unwrap();
+        let pa = propose(&mut g, &a, &ga);
+        held(g.admit(&a, &ga, &pa).unwrap());
+        let mut gate = R2RollbackGate {
+            access: ReadGate::new(&t.store(), 1, owner_scope(&a, &ga), NOW),
+            path: path.clone(),
+            old: old.clone(),
+            exit,
+            clock: c.clone(),
+        };
+        assert!(matches!(
+            g.read_owner(&a, &ga, &mut gate),
+            Err(GridError::Corrupt)
+        ));
+        assert_eq!(
+            gate.access.calls,
+            match exit {
+                R2GateExit::DeniedAfterCallback | R2GateExit::SuppressedCallbackError => 2,
+                _ => 0,
+            }
+        );
+        let mut tr = SimTransport::default();
+        assert!(matches!(
+            g.dispatch_once(&a, &ga, &mut tr),
+            Err(GridError::Poisoned)
+        ));
+        assert!(matches!(
+            g.cancellation_requests(),
+            Err(GridError::Poisoned)
+        ));
+        assert_eq!(tr.calls, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+    }
+}
+
+#[test]
+fn f1_r2_ordinary_denial_is_not_poison_and_expiry_still_closes_before_effect() {
+    for expire in [false, true] {
+        let t = Temp::new();
+        let r = registry();
+        let c = ManualClock::new();
+        let mut g = create(&t.store(), &r, &c);
+        register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+        let a = task("domain-a", 1);
+        let ga = signed_grant(&a, 1);
+        let pa = propose(&mut g, &a, &ga);
+        let hold = held(g.admit(&a, &ga, &pa).unwrap());
+        let path = t.store().join("state.v1");
+        let before = std::fs::read(&path).unwrap();
+        let mut gate = ReadGate::new(&t.store(), 1, owner_scope(&a, &ga), NOW);
+        gate.deny_after = true;
+        if expire {
+            gate.after_clock = Some((c.clone(), NOW + 10_000));
+        }
+        assert!(matches!(
+            g.read_owner(&a, &ga, &mut gate),
+            Err(GridError::Unauthorized)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut tr = SimTransport::default();
+        if expire {
+            assert!(matches!(
+                g.dispatch_once(&a, &ga, &mut tr),
+                Err(GridError::Stale)
+            ));
+            assert_eq!(tr.calls, 0);
+            assert_eq!(
+                g.cancellation_requests().unwrap(),
+                vec![LeaseCorrelation::from_hold(&hold).unwrap()]
+            );
+        } else {
+            let mut omitted = ReadGate::new(&t.store(), 1, owner_scope(&a, &ga), NOW);
+            omitted.omit = true;
+            assert!(matches!(
+                g.read_owner(&a, &ga, &mut omitted),
+                Err(GridError::Unauthorized)
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            g.dispatch_once(&a, &ga, &mut tr).unwrap();
+            assert_eq!(tr.calls, 1);
+        }
+    }
+}
+
+fn f1_r2_write_snapshot(path: &Path, disk: &serde_json::Value) -> Vec<u8> {
+    let body = serde_json::to_vec(disk).unwrap();
+    let mut bytes = Sha256::digest(&body).to_vec();
+    bytes.extend(body);
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn f1_r2_v2_runtime_deadline_zero_without_intent_rejected() {
+    let t = Temp::new();
+    let mut r = registry();
+    let c = ManualClock::new();
+    let mut g = create(&t.store(), &r, &c);
+    register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let a = task("domain-a", 1);
+    let ga = signed_grant(&a, 1);
+    let pa = propose(&mut g, &a, &ga);
+    held(g.admit(&a, &ga, &pa).unwrap());
+    drop(g);
+    let path = t.store().join("state.v1");
+    let bytes = std::fs::read(&path).unwrap();
+    let mut disk: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
+    assert!(disk["rows"][0]["intent"].is_null());
+    disk["rows"][0]["runtime_deadline_ms"] = 0.into();
+    let exact = f1_r2_write_snapshot(&path, &disk);
+    r.revision = 2;
+    r.confirmed_through_ms = NOW + 10_000;
+    c.set(NOW + 10_000);
+    assert!(matches!(
+        reopen(&t.store(), r, c, NOW + 10_000),
+        Err(GridError::Corrupt)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), exact);
+}
+
+#[test]
+fn f1_r2_v2_runtime_deadline_above_intent_rejected_equal_allowed() {
+    let t = Temp::new();
+    let mut r = registry();
+    let c = ManualClock::new();
+    let mut g = create(&t.store(), &r, &c);
+    register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let a = task("domain-a", 1);
+    let ga = signed_grant(&a, 1);
+    let pa = propose(&mut g, &a, &ga);
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    let mut tr = SimTransport::default();
+    g.dispatch_once(&a, &ga, &mut tr).unwrap();
+    let intent = tr.intent.unwrap();
+    drop(g);
+    let path = t.store().join("state.v1");
+    let bytes = std::fs::read(&path).unwrap();
+    let mut disk: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
+    disk["rows"][0]["runtime_deadline_ms"] = (intent.dispatch_deadline_ms + 1).into();
+    let exact = f1_r2_write_snapshot(&path, &disk);
+    r.revision = 2;
+    r.confirmed_through_ms = NOW + 10_000;
+    c.set(NOW + 10_000);
+    assert!(matches!(
+        reopen(&t.store(), r.clone(), c.clone(), NOW + 10_000),
+        Err(GridError::Corrupt)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), exact);
+    disk["rows"][0]["runtime_deadline_ms"] = intent.dispatch_deadline_ms.into();
+    f1_r2_write_snapshot(&path, &disk);
+    let mut g = reopen(&t.store(), r, c, NOW + 10_000).unwrap();
+    let mut gate = ReadGate::new(&t.store(), 2, owner_scope(&a, &ga), NOW + 10_000);
+    let v = g.read_owner(&a, &ga, &mut gate).unwrap().unwrap();
+    assert_eq!(v.entry.state, TaskState::Unknown);
+    assert_eq!(
+        v.correlation,
+        Some(LeaseCorrelation::from_hold(&hold).unwrap())
+    );
+    assert!(v.settlement.is_none());
+    assert_eq!(
+        g.cancellation_requests().unwrap(),
+        vec![LeaseCorrelation::from_hold(&hold).unwrap()]
+    );
+    let mut tr = SimTransport::default();
+    assert!(g.dispatch_once(&a, &ga, &mut tr).is_err());
+    assert_eq!(tr.calls, 0);
+}
+
+#[test]
+fn f1_r2_v2_receipt_after_durable_commit_rejected_equal_original_preserved() {
+    let t = Temp::new();
+    let mut r = registry();
+    let c = ManualClock::new();
+    let mut g = create(&t.store(), &r, &c);
+    let h = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let a = task("domain-a", 1);
+    let ga = signed_grant(&a, 1);
+    let pa = propose(&mut g, &a, &ga);
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    g.dispatch_once(&a, &ga, &mut SimTransport::default())
+        .unwrap();
+    let ack = ack_for(&hold);
+    let (ws, ss) = ack_signatures(8, &ack);
+    let receipt = g.ack(&h, &ack, &ws, &ss).unwrap();
+    drop(g);
+    let path = t.store().join("state.v1");
+    let bytes = std::fs::read(&path).unwrap();
+    let mut disk: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
+    let last = disk["last_ms"].as_u64().unwrap();
+    assert_eq!(receipt.settled_ms, last);
+    let mut future = receipt.clone();
+    future.settled_ms = last + 1;
+    disk["rows"][0]["receipt"] = serde_json::json!(encode(&future).unwrap());
+    let exact = f1_r2_write_snapshot(&path, &disk);
+    r.revision = 2;
+    r.confirmed_through_ms = NOW + 10_000;
+    c.set(NOW + 10_000);
+    assert!(matches!(
+        reopen(&t.store(), r.clone(), c.clone(), NOW + 10_000),
+        Err(GridError::Corrupt)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), exact);
+    std::fs::write(&path, &bytes).unwrap();
+    let mut g = reopen(&t.store(), r, c, NOW + 10_000).unwrap();
+    let mut gate = ReadGate::new(&t.store(), 2, owner_scope(&a, &ga), NOW + 10_000);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(
+        g.read_owner(&a, &ga, &mut gate)
+            .unwrap()
+            .unwrap()
+            .settlement,
+        Some(SettlementReadback {
+            receipt,
+            proof: ReleaseProof::Ack(ack)
+        })
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn f1_independent_checkpoint_rejects_valid_old_snapshot_across_restart() {
+    let t = Temp::new();
+    let mut r = registry();
+    let c = ManualClock::new();
+    let mut g = create(&t.store(), &r, &c);
+    register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let a = task("domain-a", 1);
+    let ga = signed_grant(&a, 1);
+    let old = std::fs::read(t.store().join("state.v1")).unwrap();
+    let pa = propose(&mut g, &a, &ga);
+    held(g.admit(&a, &ga, &pa).unwrap());
+    drop(g);
+    r.revision = 2;
+    r.confirmed_through_ms = NOW + 10_000;
+    c.set(NOW + 10_000);
+    let mut legitimate = reopen(&t.store(), r.clone(), c.clone(), NOW + 10_000).unwrap();
+    let mut gate = ReadGate::new(&t.store(), 2, owner_scope(&a, &ga), NOW + 10_000);
+    let expected = legitimate.read_owner(&a, &ga, &mut gate).unwrap().unwrap();
+    assert_eq!(expected.entry.state, TaskState::Unknown);
+    assert!(expected.settlement.is_none());
+    drop(legitimate);
+    std::fs::write(t.store().join("state.v1"), old).unwrap();
+    let mut rolled_back = reopen(&t.store(), r, c, NOW + 10_000).unwrap();
+    assert!(matches!(
+        rolled_back.read_owner(&a, &ga, &mut gate),
+        Err(GridError::Unauthorized)
+    ));
+}
+
+#[test]
+fn f1_legacy_snapshot_and_missing_original_proof_fail_closed() {
+    let t = Temp::new();
+    let mut r = registry();
+    let c = ManualClock::new();
+    let g = create(&t.store(), &r, &c);
+    drop(g);
+    let path = t.store().join("state.v1");
+    let bytes = std::fs::read(&path).unwrap();
+    let mut disk: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
+    disk["version"] = 1.into();
+    let body = serde_json::to_vec(&disk).unwrap();
+    let mut legacy = Sha256::digest(&body).to_vec();
+    legacy.extend(body);
+    std::fs::write(&path, &legacy).unwrap();
+    r.revision = 2;
+    r.confirmed_through_ms = NOW + 10_000;
+    c.set(NOW + 10_000);
+    assert!(reopen(&t.store(), r, c, NOW + 10_000).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), legacy);
+
+    let t = Temp::new();
+    let mut r = registry();
+    let c = ManualClock::new();
+    let mut g = create(&t.store(), &r, &c);
+    let h = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let a = task("domain-a", 1);
+    let ga = signed_grant(&a, 1);
+    let pa = propose(&mut g, &a, &ga);
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    g.dispatch_once(&a, &ga, &mut SimTransport::default())
+        .unwrap();
+    let ack = ack_for(&hold);
+    let (ws, ss) = ack_signatures(8, &ack);
+    g.ack(&h, &ack, &ws, &ss).unwrap();
+    drop(g);
+    let path = t.store().join("state.v1");
+    let bytes = std::fs::read(&path).unwrap();
+    let disk: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
+    r.revision = 2;
+    r.confirmed_through_ms = NOW + 10_000;
+    c.set(NOW + 10_000);
+    let mut conflicting = ack.clone();
+    conflicting.result = Some(d(92));
+    for proof in [
+        serde_json::Value::Null,
+        serde_json::json!({"Ack": encode(&conflicting).unwrap()}),
+    ] {
+        let mut corrupted = disk.clone();
+        corrupted["rows"][0]["proof"] = proof;
+        let body = serde_json::to_vec(&corrupted).unwrap();
+        let mut malformed = Sha256::digest(&body).to_vec();
+        malformed.extend(body);
+        std::fs::write(&path, &malformed).unwrap();
+        assert!(reopen(&t.store(), r.clone(), c.clone(), NOW + 10_000).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), malformed);
+    }
+}
+#[test]
+fn f1_recovered_receipt_is_original_and_revoked_readers_fail_closed() {
+    let t = Temp::new();
+    let mut r = registry();
+    let c = ManualClock::new();
+    let mut g = create(&t.store(), &r, &c);
+    let h = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let a = task("domain-a", 1);
+    let ga = signed_grant(&a, 1);
+    let pa = propose(&mut g, &a, &ga);
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    let mut tr = SimTransport {
+        fail: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        g.dispatch_once(&a, &ga, &mut tr),
+        Err(GridError::TransportUnknown)
+    ));
+    let corr = LeaseCorrelation::from_hold(&hold).unwrap();
+    drop(g);
+    r.revision = 2;
+    r.confirmed_through_ms = NOW + 10_000;
+    c.set(NOW + 10_000);
+    let mut g = reopen(&t.store(), r.clone(), c.clone(), NOW + 10_000).unwrap();
+    let mut gate = ReadGate::new(&t.store(), 2, owner_scope(&a, &ga), NOW + 10_000);
+    let historical = g.read_owner(&a, &ga, &mut gate).unwrap().unwrap();
+    assert_eq!(historical.entry.state, TaskState::Unknown);
+    assert_eq!(historical.correlation, Some(corr.clone()));
+    assert!(historical.settlement.is_none());
+    let body = RecoveryBinding {
+        context: context("domain-a", Purpose::Recovery),
+        key: corr.key.clone(),
+        lease: corr.lease,
+        worker: corr.worker,
+        epoch: corr.epoch,
+        report: corr.report,
+        connection: corr.connection,
+        admission_digest: corr.admission_digest,
+        resources_digest: corr.resources_digest,
+        fence: corr.fence,
+        proof_digest: hold.recovery_commitment,
+    };
+    let binding = SignedRecoveryBinding {
+        signature: sign(&body),
+        body,
+    };
+    let proof = Reconciliation {
+        correlation: corr.clone(),
+        recovery_binding_digest: digest(&binding.body).unwrap(),
+        recovery_commitment: hold.recovery_commitment,
+        evidence: EvidenceKind::RecoveredStopped,
+        evidence_digest: d(60),
+    };
+    let sig = key(30)
+        .sign(&control_message(ControlRole::SupervisorRecovery, GRID, &proof).unwrap())
+        .to_bytes();
+    let receipt = g
+        .reconcile(&binding, &proof, &tr.secret.unwrap(), &sig)
+        .unwrap();
+    let expected = SettlementReadback {
+        proof: ReleaseProof::Recovery(proof),
+        receipt,
+    };
+    let mut gate = ReadGate::new(&t.store(), 2, owner_scope(&a, &ga), NOW + 10_000);
+    let history = g.read_owner(&a, &ga, &mut gate).unwrap().unwrap();
+    assert_eq!(history.entry.state, TaskState::Unknown);
+    assert_eq!(history.settlement, Some(expected.clone()));
+    let mut worker_gate = ReadGate::new(
+        &t.store(),
+        2,
+        ReadScope::WorkerSettlement(corr.clone()),
+        NOW + 10_000,
+    );
+    assert_eq!(
+        g.read_worker_settlement(&corr, &mut worker_gate).unwrap(),
+        Some(expected)
+    );
+    let mut live = ReadGate::new(
+        &t.store(),
+        2,
+        ReadScope::WorkerHeld(corr.clone()),
+        NOW + 10_000,
+    );
+    assert!(g.observe_held(&h, &corr, &mut live).is_err());
+    r.revision = 3;
+    r.owners.clear();
+    r.workers.remove(&worker_id(8));
+    g.replace_registry(r).unwrap();
+    let before = std::fs::read(t.store().join("state.v1")).unwrap();
+    let mut gate = ReadGate::new(&t.store(), 3, owner_scope(&a, &ga), NOW + 10_000);
+    let mut worker_gate = ReadGate::new(
+        &t.store(),
+        3,
+        ReadScope::WorkerSettlement(corr.clone()),
+        NOW + 10_000,
+    );
+    assert!(g.read_owner(&a, &ga, &mut gate).is_err());
+    assert!(g.read_worker_settlement(&corr, &mut worker_gate).is_err());
+    assert_eq!(std::fs::read(t.store().join("state.v1")).unwrap(), before);
 }
 #[derive(Default)]
 struct SimTransport {
