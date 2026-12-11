@@ -1,12 +1,15 @@
 # loxi-orchestrator
-Domain-independent distributed execution, scheduling, leases and recovery (Rust)
+Domain-independent distributed execution, scheduling, leases and recovery (Rust).
 
-LOXI V1 infrastructure service: authenticated registry, exact-profile scheduling,
-durable fenced admission, single-attempt dispatch and correlated recovery.
-See [the V1 contract and offline verification](docs/ORCHESTRATOR-V1.md).
-LOXI-40 F1 adds authenticated observation and original settlement readback;
-see [F1 boundary and journal V2 compatibility](docs/GRID-OBSERVATION-F1.md).
-LOXI-40 F2 adds the local live-effect and signed-ticket acceptance boundary;
-see [F2 local-only scope and integration gates](docs/GRID-LIVE-GATE-F2.md).
-This is a local Rust API with an injected transport, not a production network
-server or worker SDK. Core is pinned to its reviewed Git commit.
+LOXI-75 C2 candidate: authenticated Node snapshots, exact-profile admission,
+separate Grid and Node custody, exact provider duration policy, optional
+barrier-based execution cap distinct from Dd, and correlated settlement/recovery. See the [Grid contract](docs/ORCHESTRATOR-V1.md),
+[authenticated readback (F1)](docs/GRID-OBSERVATION-F1.md), and
+[local effect boundary (F2)](docs/GRID-LIVE-GATE-F2.md).
+
+This is a local Rust API with injected privileged authorities and transport,
+not a production Network Server or Execution Server. The mandatory external
+recovery custody interface must durably bind the original preimage before
+Pending; no preimage travels in assignment or start. Physical custody, real
+process stop, external trust integrations and consumer alignment remain
+separate integration gates. Core is pinned to its reviewed Git commit.

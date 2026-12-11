@@ -4,26 +4,21 @@ use loxi_orchestrator::{Error as GridError, Result as GridResult, *};
 use sha2::{Digest as _, Sha256};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::VecDeque,
     io::Write,
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
 };
-mod f2;
+
+#[allow(dead_code)]
+mod support;
 const NOW: u64 = 10_000;
 const GRID: ServiceId = ServiceId([21; 16]);
 const ISSUER: AuthorityId = AuthorityId([1; 16]);
 const KEY: KeyId = KeyId([2; 16]);
 fn name(s: &str) -> Name {
     Name::new(s).unwrap()
-}
-fn q(domain: &str, n: &str) -> QualifiedId {
-    QualifiedId {
-        domain: name(domain),
-        name: name(n),
-        version: 1,
-    }
 }
 fn d(n: u8) -> Digest {
     Digest([n; 32])
@@ -68,7 +63,7 @@ fn signed_grant(task: &TaskRequest, nonce: u8) -> SignedOwnerGrant {
         grant: GrantId([nonce; 16]),
         key: task.key.clone(),
         requirement_digest: task.semantic_digest().unwrap(),
-        session: d(17),
+        session: d(18),
     };
     SignedOwnerGrant {
         signature: sign(&body),
@@ -81,159 +76,57 @@ fn signed_admission(body: Admission) -> SignedAdmission {
         body,
     }
 }
-fn profile(domain: &str) -> ProfileIdentity {
-    ProfileIdentity {
-        schema: q(domain, "profile"),
-        artifact: d(11),
-        descriptor: d(12),
-        capabilities: List(vec![q(domain, "execute")]),
-    }
-}
-fn amount() -> ResourceAmount {
-    ResourceAmount {
-        kind: ResourceKind::Cpu,
-        unit: Unit::Millicores,
-        amount: 1000,
-    }
-}
-fn bounds() -> ResourceBounds {
-    ResourceBounds {
-        minimum: List(vec![amount()]),
-    }
-}
-fn execution() -> ExecutionPolicy {
-    ExecutionPolicy {
-        retry: RetryPolicy::Never,
-        payment: PaymentPolicy::FreeOnly,
-        max_runtime_ms: 500,
-    }
-}
-fn policy(domain: &str) -> DomainPolicy {
-    let scopes = [Purpose::OwnerGrant, Purpose::Admission, Purpose::Recovery]
-        .into_iter()
-        .map(|purpose| KeyScope {
-            issuer: ISSUER,
-            key: KEY,
-            algorithm: SignatureAlgorithm::Ed25519,
-            audience: Audience::Grid,
-            audience_id: GRID,
-            purpose,
-        })
-        .collect();
-    DomainPolicy {
-        domain: name(domain),
-        authority: ISSUER,
-        generation: 1,
-        operations: List(vec![q(domain, "execute")]),
-        profile_schemas: List(vec![q(domain, "profile")]),
-        capabilities: List(vec![q(domain, "execute")]),
-        payload_schemas: List(vec![q(domain, "input")]),
-        keys: List(scopes),
-        execution: execution(),
-        freshness: FreshnessPolicy {
-            report_ttl_ms: 5_000,
-            heartbeat_ttl_ms: 1_000,
-            issuance_skew_ms: 0,
-        },
-    }
-}
 fn task(domain: &str, request: u8) -> TaskRequest {
-    TaskRequest {
-        key: IdempotencyKey {
-            domain: name(domain),
-            owner: owner(),
-            request: RequestId([request; 16]),
-        },
-        requirement: Requirement {
-            operation: q(domain, "execute"),
-            profile: profile(domain).reference().unwrap(),
-            required: List(vec![q(domain, "execute")]),
-            affinities: List(vec![d(13)]),
-            resources: bounds(),
-            inputs: List(vec![PayloadRef {
-                id: d(14),
-                content: d(15),
-                schema: q(domain, "input"),
-                bytes: 7,
-            }]),
-            parameters: None,
-            window: window(),
-            policy: execution(),
-        },
-    }
+    let mut t = support::fixture(domain, "execute").task;
+    t.key.request = RequestId([request; 16]);
+    t.requirement.policy.duration.max_execution_ms = Some(500);
+    t
 }
 fn worker_id(n: u8) -> WorkerId {
     WorkerId([n; 16])
 }
-fn worker(n: u8, domain: &str, atom: u8) -> WorkerPolicy {
-    let claim = ResourceClaim {
-        slices: List(vec![ResourceSlice {
-            host: HostId([3; 16]),
-            resource: ResourceId([n; 16]),
-            quantity: amount(),
-            atoms: List(vec![ResourceId([atom; 16])]),
-        }]),
-    };
-    WorkerPolicy {
-        inventory: ResourceInventory {
-            issuer: AuthorityId([25; 16]),
-            worker: worker_id(n),
-            host: HostId([3; 16]),
-            generation: 1,
-            validity: window(),
-            slices: List(claim.slices.0.clone()),
-        },
-        claims: vec![claim],
-        domains: BTreeSet::from([name(domain)]),
-        profiles: BTreeSet::from([profile(domain).reference().unwrap().identity]),
-        worker_key: key(n).verifying_key(),
+fn fixture_for_worker(n: u8, domain: &str) -> support::Fixture {
+    support::fixture_for(domain, "execute", n, n - 5, n + 19)
+}
+fn registry_at(path: &Path) -> Registry {
+    let custody = std::sync::Arc::new(support::Custody {
+        dir: path.join("external-recovery"),
+        mode: std::sync::atomic::AtomicU8::new(0),
+    });
+    let a = fixture_for_worker(8, "domain-a");
+    let b = fixture_for_worker(9, "domain-b");
+    let mut r = support::registry(&a, custody.clone());
+    let r2 = support::registry(&b, custody);
+    r.workers.extend(r2.workers);
+    r.control_keys.extend(r2.control_keys);
+    r.policies.extend(r2.policies);
+    r.profiles.extend(r2.profiles);
+    r
+}
+fn registry(t: &Temp) -> Registry {
+    registry_at(&t.0)
+}
+fn refresh_registry(r: &mut Registry) {
+    for w in r.workers.values_mut() {
+        for x in &mut w.executions {
+            let ControlBody::ExecutionAuthorization(mut a) = x.authorization.message.body.clone()
+            else {
+                panic!()
+            };
+            a.registry_rev = r.revision;
+            a.domain_policy_digest = digest(&r.policies[&a.operation.domain]).unwrap();
+            x.authorization = support::control(
+                ControlBody::ExecutionAuthorization(a),
+                w.inventory.host,
+                NOW,
+                30_000,
+            );
+        }
     }
 }
-fn registry() -> Registry {
-    let mut policies = BTreeMap::new();
-    let mut profiles = BTreeMap::new();
-    for domain in ["domain-a", "domain-b"] {
-        let p = profile(domain);
-        let reference = p.reference().unwrap();
-        profiles.insert(
-            reference.identity,
-            ProfileOffer {
-                offer: Offer {
-                    profile: reference,
-                    capabilities: p.capabilities.clone(),
-                    resources: bounds(),
-                    validity: window(),
-                    policy_generation: 1,
-                },
-                profile: p,
-            },
-        );
-        policies.insert(name(domain), policy(domain));
-    }
-    Registry {
-        grid: GRID,
-        revision: 1,
-        confirmed_through_ms: NOW,
-        revocation: RevocationFreshness {
-            max_staleness_ms: 10_000,
-        },
-        policies,
-        keys: BTreeMap::from([((ISSUER, KEY), PublicKey::Ed25519(key(1).verifying_key()))]),
-        owners: vec![OwnerSession {
-            owner: owner(),
-            session: d(17),
-            expires_ms: 50_000,
-        }],
-        profiles,
-        workers: BTreeMap::from([
-            (worker_id(8), worker(8, "domain-a", 5)),
-            (worker_id(9), worker(9, "domain-b", 5)),
-        ]),
-        supervisors: BTreeMap::from([
-            (worker_id(8), key(30).verifying_key()),
-            (worker_id(9), key(31).verifying_key()),
-        ]),
-    }
+fn replace(g: &mut Grid<ManualClock>, mut r: Registry) -> GridResult<()> {
+    refresh_registry(&mut r);
+    g.replace_registry(r)
 }
 #[derive(Clone)]
 struct ManualClock {
@@ -307,10 +200,11 @@ fn time_trust() -> ReopenTimeTrust {
 }
 fn reopen(
     path: &Path,
-    r: Registry,
+    mut r: Registry,
     c: ManualClock,
     independent_utc: u64,
 ) -> GridResult<Grid<ManualClock>> {
+    refresh_registry(&mut r);
     Grid::open_with_time(
         path,
         r,
@@ -339,42 +233,105 @@ impl Drop for Temp {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-fn announce(
-    w: &WorkerPolicy,
-    n: u8,
-    epoch: u8,
-    affinity: bool,
-    capabilities: bool,
-) -> WorkerAnnouncement {
-    let mut caps: Vec<_> = w.domains.iter().map(|x| q(&x.0 .0, "execute")).collect();
-    caps.sort();
-    WorkerAnnouncement {
-        worker: worker_id(n),
-        epoch: EpochId([epoch; 16]),
-        report: ReportId([epoch + 1; 16]),
-        declared_capabilities: List(if capabilities { caps } else { vec![] }),
-        declared_profiles: List(w.profiles.iter().copied().collect()),
-        declared_affinities: List(if affinity { vec![d(13)] } else { vec![] }),
-        declared_resources: w.inventory.slices.clone(),
-    }
-}
 fn register(
     grid: &mut Grid<ManualClock>,
     w: &WorkerPolicy,
     n: u8,
-    epoch: u8,
-    affinity: bool,
+    seq: u8,
+    _affinity: bool,
     capabilities: bool,
 ) -> SessionHandle {
     let c = grid.challenge(worker_id(n)).unwrap();
-    let a = announce(w, n, epoch, affinity, capabilities);
-    let sig = key(n)
-        .sign(&registration_message(&c, &a).unwrap())
-        .to_bytes();
-    grid.register(&c, a, &sig).unwrap()
+    let now = c.message.context.validity.issued_ms;
+    let mut f = fixture_for_worker(n, &w.domains.iter().next().unwrap().0 .0);
+    f.inventory = w.inventory.clone();
+    f.executor = w.executors[0].clone();
+    let mut s = f.snapshot.clone();
+    s.node_policy_digest = digest(&w.provider_policy).unwrap();
+    s.node_policy_rev = w.provider_policy.generation;
+    s.seq = u64::from(seq);
+    let (r, a, s) = registration_parts(
+        &c,
+        &f,
+        s,
+        now,
+        if capabilities {
+            w.executors.as_slice()
+        } else {
+            &[]
+        },
+    );
+    grid.register(&c, &r, a, s).unwrap()
+}
+fn registration_parts(
+    c: &SignedControl,
+    f: &support::Fixture,
+    mut s: NodeSnapshot,
+    now: u64,
+    executors: &[ExecutorDescriptor],
+) -> (SignedControl, WorkerAnnouncement, NodeSnapshot) {
+    let ControlBody::RegistrationChallenge(challenge) = &c.message.body else {
+        panic!()
+    };
+    s.connection = challenge.connection;
+    s.report = ReportId([s.seq as u8; 16]);
+    s.started_ms = now;
+    s.finished_ms = now;
+    s.expires_ms = now + 5000;
+    s.remaining_local_ttl_ms = 5000;
+    s.charges_digest = digest(&s.charges).unwrap();
+    s.remaining = remaining(&f.inventory.topology, &s.budget, &s.charges)
+        .unwrap()
+        .pools;
+    let mut refs = executors
+        .iter()
+        .map(|e| ExecutorRef {
+            executor: e.executor,
+            descriptor_digest: digest(e).unwrap(),
+        })
+        .collect::<Vec<_>>();
+    refs.sort_by_key(|e| e.executor);
+    let a = WorkerAnnouncement {
+        host: s.host,
+        worker: s.worker,
+        grid: s.grid,
+        authority_epoch: s.authority_epoch,
+        epoch: s.epoch,
+        report: s.report,
+        connection: s.connection,
+        seq: s.seq,
+        inventory_digest: digest(&f.inventory).unwrap(),
+        topology_digest: s.topology_digest,
+        node_policy_rev: s.node_policy_rev,
+        node_policy_digest: s.node_policy_digest,
+        executors: List(refs),
+        snapshot_digest: digest(&s).unwrap(),
+    };
+    let r = NodeReport {
+        challenge_digest: digest(challenge).unwrap(),
+        host: s.host,
+        worker: s.worker,
+        grid: s.grid,
+        authority_epoch: s.authority_epoch,
+        epoch: s.epoch,
+        report: s.report,
+        connection: s.connection,
+        seq: s.seq,
+        registry_rev: challenge.registry_rev,
+        announcement_digest: digest(&a).unwrap(),
+        snapshot_digest: digest(&s).unwrap(),
+        issued_ms: now,
+    };
+    (
+        support::control(ControlBody::NodeReport(r), s.host, now, now + 5000),
+        a,
+        s,
+    )
 }
 fn create(path: &Path, r: &Registry, c: &ManualClock) -> Grid<ManualClock> {
-    Grid::create(path, r.clone(), c.clone()).unwrap()
+    let mut r = r.clone();
+    refresh_registry(&mut r);
+    Grid::create(path, r, c.clone()).unwrap()
 }
 fn propose(grid: &mut Grid<ManualClock>, t: &TaskRequest, g: &SignedOwnerGrant) -> SignedAdmission {
     signed_admission(
@@ -384,27 +341,112 @@ fn propose(grid: &mut Grid<ManualClock>, t: &TaskRequest, g: &SignedOwnerGrant) 
 }
 fn held(outcome: AdmissionOutcome) -> Hold {
     match outcome {
-        AdmissionOutcome::Held(h) => h,
-        _ => panic!("expected fresh hold"),
+        AdmissionOutcome::Pending(h) => h,
+        _ => panic!("expected fresh Pending"),
     }
 }
-fn ack_for(h: &Hold) -> TerminalAck {
+fn confirm_refresh(
+    g: &mut Grid<ManualClock>,
+    t: &TaskRequest,
+    gr: &SignedOwnerGrant,
+    h: &Hold,
+    now: u64,
+) -> SessionHandle {
+    let mut c = support::Confirm {
+        calls: 0,
+        response: None,
+        now,
+        fail: false,
+    };
+    assert_eq!(
+        g.confirm_once(t, gr, &mut c).unwrap(),
+        ConfirmationOutcome::Confirmed
+    );
+    let f = fixture_for_worker(h.placement.worker.0[0], &t.key.domain.0 .0);
+    let mut s = f.snapshot.clone();
+    s.seq = u64::from(h.placement.report.0[0]) + 1;
+    s.custody_rev = h.placement.expected_custody_rev + 1;
+    support::add_charge(&mut s, h, ChargeState::Confirmed);
+    support::register(g, &f, s, now)
+}
+fn ack_for(h: &Hold, i: &DispatchIntent, barrier: &SignedControl, now: u64) -> TerminalAck {
     TerminalAck {
         correlation: LeaseCorrelation::from_hold(h).unwrap(),
+        confirmation_digest: i.confirmation_digest,
+        intent_digest: digest(i).unwrap(),
+        start_evidence_digest: Some(digest(barrier).unwrap()),
         terminal: TerminalState::Completed,
         evidence: EvidenceKind::OriginalProcessStopped,
         evidence_digest: d(50),
         result: Some(d(51)),
+        stopped_custody_rev: i.confirmed_custody_rev + 2,
+        stopped_ms: now,
     }
 }
-fn ack_signatures(n: u8, ack: &TerminalAck) -> ([u8; 64], [u8; 64]) {
+fn signed_ack(ack: TerminalAck, now: u64) -> ReleaseProof {
+    let host = ack.correlation.placement.host;
+    ReleaseProof::Ack(support::control(
+        ControlBody::TerminalAck(ack),
+        host,
+        now,
+        now + 200,
+    ))
+}
+fn original_secret(t: &Temp, h: &Hold) -> [u8; 32] {
+    support::Custody {
+        dir: t.0.join("external-recovery"),
+        mode: std::sync::atomic::AtomicU8::new(0),
+    }
+    .secret(h)
+}
+fn replay_existing(
+    g: &mut Grid<ManualClock>,
+    task: &TaskRequest,
+    grant: &SignedOwnerGrant,
+    a: &SignedAdmission,
+) -> GridResult<AdmissionOutcome> {
+    // An existing-row query uses a fresh signed admission binding to this
+    // same logical request; no new proposal, no hold or transport.
+    let mut b = a.body.clone();
+    b.grant = grant.body.grant;
+    b.grant_digest = digest(&grant.body)?;
+    b.requirement_digest = task.semantic_digest()?;
+    g.admit(task, grant, &signed_admission(b))
+}
+fn recovery_proof(
+    h: &Hold,
+    i: &DispatchIntent,
+    barrier: &SignedControl,
+    now: u64,
+) -> (SignedRecoveryBinding, ReleaseProof) {
+    let mut b = support::recovery(
+        h,
+        now,
+        Some(i.confirmation_digest),
+        Some(digest(i).unwrap()),
+    );
+    b.body.start_evidence_digest = Some(digest(barrier).unwrap());
+    b.signature = sign(&b.body);
+    let p = Reconciliation {
+        correlation: LeaseCorrelation::from_hold(h).unwrap(),
+        confirmation_digest: i.confirmation_digest,
+        intent_digest: Some(digest(i).unwrap()),
+        start_evidence_digest: Some(digest(barrier).unwrap()),
+        recovery_binding_digest: digest(&b).unwrap(),
+        recovery_commitment: h.recovery_commitment,
+        evidence: EvidenceKind::RecoveredStopped,
+        evidence_digest: d(60),
+        stopped_custody_rev: i.confirmed_custody_rev + 2,
+        stopped_ms: now,
+    };
     (
-        key(n)
-            .sign(&control_message(ControlRole::WorkerAck, GRID, ack).unwrap())
-            .to_bytes(),
-        key(n + 22)
-            .sign(&control_message(ControlRole::SupervisorAck, GRID, ack).unwrap())
-            .to_bytes(),
+        b,
+        ReleaseProof::Recovery(support::control(
+            ControlBody::Reconciliation(p),
+            h.placement.host,
+            now,
+            now + 200,
+        )),
     )
 }
 // F1 synthetic independent scope, checkpoint and time authority. The test
@@ -501,106 +543,91 @@ fn owner_scope(t: &TaskRequest, grant: &SignedOwnerGrant) -> ReadScope {
 }
 
 #[test]
-fn f1_exact_idle_and_held_observation_no_reservation_or_replay() {
+fn f1_exact_node_and_held_observation_no_reservation_or_replay() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     let h8 = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
     let h9 = register(&mut g, &r.workers[&worker_id(9)], 9, 41, false, true);
-    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(h8.clone()), NOW);
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerNode(h8.clone()), NOW);
     let before = std::fs::read(t.store().join("state.v1")).unwrap();
-    let initial = g.observe_idle(&h8, &mut gate).unwrap();
-    assert_eq!(initial.original, initial.current);
-    assert_eq!(initial.original.availability, Availability::Idle);
-    assert_eq!(initial.original.connection, h8.connection());
-    assert_eq!(initial.original.epoch, h8.epoch());
-    assert_eq!(initial.original.report, h8.report());
+    let initial = g.observe_node(&h8, &mut gate).unwrap();
+    assert_eq!(initial.snapshot.connection, h8.connection());
+    assert_eq!(initial.snapshot.epoch, h8.epoch());
+    assert_eq!(initial.snapshot.report, h8.report());
     assert_eq!(initial.inventory, r.workers[&worker_id(8)].inventory);
+    assert!(initial.snapshot.charges.charges.0.is_empty());
     assert_eq!(gate.calls, 2);
-    assert!(g.observe_idle(&h9, &mut gate).is_err());
+    assert!(g.observe_node(&h9, &mut gate).is_err());
     assert_eq!(std::fs::read(t.store().join("state.v1")).unwrap(), before);
     c.set(NOW + 20);
-    g.heartbeat(
-        &h8,
-        1,
-        &key(8).sign(&heartbeat_message(GRID, &h8, 1)).to_bytes(),
-    )
-    .unwrap();
-    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(h8.clone()), NOW + 20);
-    let updated = g.observe_idle(&h8, &mut gate).unwrap();
-    assert_eq!(updated.original, initial.original);
-    assert_eq!(updated.current.heartbeat_ms, NOW + 20);
+    let h8 = register(&mut g, &r.workers[&worker_id(8)], 8, 42, false, true);
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerNode(h8.clone()), NOW + 20);
+    let updated = g.observe_node(&h8, &mut gate).unwrap();
+    assert_eq!(updated.snapshot.connection, initial.snapshot.connection);
+    assert!(updated.snapshot.seq > initial.snapshot.seq);
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
     let hold = held(g.admit(&a, &ga, &pa).unwrap());
     let corr = LeaseCorrelation::from_hold(&hold).unwrap();
-    let mut idle = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(h9.clone()), NOW + 20);
-    assert!(matches!(
-        g.observe_idle(&h9, &mut idle),
-        Err(GridError::Busy)
-    ));
     let mut live = ReadGate::new(&t.store(), 1, ReadScope::WorkerHeld(corr.clone()), NOW + 20);
-    assert!(
-        g.observe_held(&h8, &corr, &mut live).is_err(),
-        "hold without original intent"
-    );
+    assert!(g.observe_held(&corr, &mut live).is_err());
+    let _ = confirm_refresh(&mut g, &a, &ga, &hold, NOW + 20);
     let mut tr = SimTransport::default();
     g.dispatch_once(&a, &ga, &mut tr).unwrap();
     let mut live = ReadGate::new(&t.store(), 1, ReadScope::WorkerHeld(corr.clone()), NOW + 20);
     let before = std::fs::read(t.store().join("state.v1")).unwrap();
-    let view = g.observe_held(&h8, &corr, &mut live).unwrap();
-    assert_eq!(view.registration.original, initial.original);
-    assert_eq!(view.registration.current.availability, Availability::Held);
-    assert_eq!(view.original_idle, updated.current);
-    assert_eq!(
-        digest(&view.original_idle).unwrap(),
-        pa.body.observation_digest
-    );
+    let view = g.observe_held(&corr, &mut live).unwrap();
+    assert_eq!(view.selection.observation, updated.observation);
+    assert!(view.registration.snapshot.seq > updated.snapshot.seq);
+    assert_eq!(view.registration.snapshot.charges.charges.0.len(), 1);
     assert_eq!(view.hold, hold);
-    assert_eq!(view.intent, tr.intent.unwrap());
+    assert_eq!(view.intent, tr.intent.clone().unwrap());
     assert_eq!(view.owner_session, ga.body.session);
     assert_eq!(
-        view.runtime_deadline_ms,
-        NOW + 20 + a.requirement.policy.max_runtime_ms
+        view.max_execution_ms,
+        a.requirement.policy.duration.max_execution_ms
     );
-    assert!(g.observe_held(&h9, &corr, &mut live).is_err());
-    let mut wrong = corr.clone();
-    wrong.fence += 1;
-    let mut bad = ReadGate::new(
-        &t.store(),
-        1,
-        ReadScope::WorkerHeld(wrong.clone()),
-        NOW + 20,
-    );
-    assert!(g.observe_held(&h8, &wrong, &mut bad).is_err());
-    wrong = corr.clone();
-    wrong.report = ReportId([99; 16]);
-    let mut bad = ReadGate::new(
-        &t.store(),
-        1,
-        ReadScope::WorkerHeld(wrong.clone()),
-        NOW + 20,
-    );
-    assert!(g.observe_held(&h8, &wrong, &mut bad).is_err());
+    let mut unauthorized = ReadGate::new(&t.store(), 1, ReadScope::WorkerNode(h9), NOW + 20);
+    assert!(g.observe_held(&corr, &mut unauthorized).is_err());
+    for wrong in [
+        {
+            let mut x = corr.clone();
+            x.fence += 1;
+            x
+        },
+        {
+            let mut x = corr.clone();
+            x.placement.report = ReportId([99; 16]);
+            x
+        },
+    ] {
+        let mut bad = ReadGate::new(
+            &t.store(),
+            1,
+            ReadScope::WorkerHeld(wrong.clone()),
+            NOW + 20,
+        );
+        assert!(g.observe_held(&wrong, &mut bad).is_err());
+    }
     assert_eq!(std::fs::read(t.store().join("state.v1")).unwrap(), before);
-    assert!(g
-        .dispatch_once(&a, &ga, &mut SimTransport::default())
-        .is_err());
+    assert!(g.dispatch_once(&a, &ga, &mut tr).is_err());
+    assert_eq!(tr.calls, 1);
     g.cancel(&a, &ga).unwrap();
     let mut live = ReadGate::new(&t.store(), 1, ReadScope::WorkerHeld(corr.clone()), NOW + 20);
-    assert!(g.observe_held(&h8, &corr, &mut live).is_err());
-    assert!(!g.cancellation_requests().unwrap().is_empty());
+    assert!(g.observe_held(&corr, &mut live).is_err());
+    assert_eq!(g.cancellation_requests().unwrap(), vec![corr]);
 }
 
 #[test]
 fn f1_owner_lost_admit_is_exact_session_and_nonmutating() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     r.owners.push(OwnerSession {
         owner: owner(),
-        session: d(18),
+        session: d(20),
         expires_ms: 50_000,
     });
     let mut foreign = owner();
@@ -622,7 +649,7 @@ fn f1_owner_lost_admit_is_exact_session_and_nonmutating() {
     let before = std::fs::read(t.store().join("state.v1")).unwrap();
     let mut gate = ReadGate::new(&t.store(), 1, owner_scope(&a, &ga), NOW);
     let v = g.read_owner(&a, &ga, &mut gate).unwrap().unwrap();
-    assert_eq!(v.entry.state, TaskState::Held);
+    assert_eq!(v.entry.state, TaskState::Pending);
     assert_eq!(
         v.correlation,
         Some(LeaseCorrelation::from_hold(&hold).unwrap())
@@ -633,7 +660,7 @@ fn f1_owner_lost_admit_is_exact_session_and_nonmutating() {
     invalid.signature = loxi_core::Signature(List(vec![0; 64]));
     assert!(g.read_owner(&a, &invalid, &mut gate).is_err());
     let mut new_session = signed_grant(&a, 2);
-    new_session.body.session = d(18);
+    new_session.body.session = d(20);
     new_session.signature = sign(&new_session.body);
     let mut wrong = ReadGate::new(&t.store(), 1, owner_scope(&a, &new_session), NOW);
     assert!(g.read_owner(&a, &new_session, &mut wrong).is_err());
@@ -654,7 +681,7 @@ fn f1_owner_lost_admit_is_exact_session_and_nonmutating() {
     let mut wrong = ReadGate::new(&t.store(), 1, owner_scope(&changed, &changed_grant), NOW);
     assert!(matches!(
         g.read_owner(&changed, &changed_grant, &mut wrong),
-        Err(GridError::Conflict)
+        Err(GridError::Unauthorized)
     ));
     assert_eq!(std::fs::read(t.store().join("state.v1")).unwrap(), before);
     assert_eq!(
@@ -664,27 +691,35 @@ fn f1_owner_lost_admit_is_exact_session_and_nonmutating() {
     let fresh = signed_grant(&a, 5);
     assert_eq!(g.read_owner(&a, &fresh, &mut gate).unwrap(), Some(v));
     assert_eq!(
-        g.consume_existing(&a, &fresh).unwrap(),
+        replay_existing(&mut g, &a, &fresh, &pa).unwrap(),
         AdmissionOutcome::Existing
     );
-    assert_eq!(g.entry(&a, &ga).unwrap().unwrap().state, TaskState::Held);
+    assert_eq!(g.entry(&a, &ga).unwrap().unwrap().state, TaskState::Pending);
 }
 
 #[test]
 fn f1_original_ack_and_receipt_readback_survive_reopen_without_release_replay() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
-    let handle = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let _handle = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
     let hold = held(g.admit(&a, &ga, &pa).unwrap());
-    g.dispatch_once(&a, &ga, &mut SimTransport::default())
+    confirm_refresh(&mut g, &a, &ga, &hold, NOW);
+    let mut tr = SimTransport::default();
+    g.dispatch_once(&a, &ga, &mut tr).unwrap();
+    g.record_barrier(tr.barrier.as_ref().unwrap(), None)
         .unwrap();
-    let ack = ack_for(&hold);
-    let (ws, ss) = ack_signatures(8, &ack);
+    let ack = ack_for(
+        &hold,
+        tr.intent.as_ref().unwrap(),
+        tr.barrier.as_ref().unwrap(),
+        NOW,
+    );
+    let proof = signed_ack(ack.clone(), NOW);
     let corr = ack.correlation.clone();
     let mut worker_gate = ReadGate::new(
         &t.store(),
@@ -696,10 +731,10 @@ fn f1_original_ack_and_receipt_readback_survive_reopen_without_release_replay() 
         .read_worker_settlement(&corr, &mut worker_gate)
         .unwrap()
         .is_none());
-    let receipt = g.ack(&handle, &ack, &ws, &ss).unwrap();
+    let receipt = g.settle(proof.clone(), None).unwrap();
     let expected = SettlementReadback {
         receipt,
-        proof: ReleaseProof::Ack(ack),
+        proof: proof.clone(),
     };
     let mut worker_gate = ReadGate::new(
         &t.store(),
@@ -749,7 +784,7 @@ fn f1_original_ack_and_receipt_readback_survive_reopen_without_release_replay() 
         ReadScope::WorkerHeld(corr.clone()),
         NOW + 10_000,
     );
-    assert!(g.observe_held(&handle, &corr, &mut live).is_err());
+    assert!(g.observe_held(&corr, &mut live).is_err());
     assert!(g
         .dispatch_once(&a, &ga, &mut SimTransport::default())
         .is_err());
@@ -759,15 +794,15 @@ fn f1_original_ack_and_receipt_readback_survive_reopen_without_release_replay() 
 #[test]
 fn f1_no_dispatch_requires_positive_original_proof_and_preserves_uncertainty() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
-    let hold = held(g.admit(&a, &ga, &pa).unwrap());
-    let corr = LeaseCorrelation::from_hold(&hold).unwrap();
+    let h = held(g.admit(&a, &ga, &pa).unwrap());
+    let corr = LeaseCorrelation::from_hold(&h).unwrap();
     g.cancel(&a, &ga).unwrap();
     let mut gate = ReadGate::new(
         &t.store(),
@@ -779,34 +814,72 @@ fn f1_no_dispatch_requires_positive_original_proof_and_preserves_uncertainty() {
         .read_worker_settlement(&corr, &mut gate)
         .unwrap()
         .is_none());
-    assert_eq!(g.cancellation_requests().unwrap(), vec![corr.clone()]);
-    let proof = NoDispatchProof {
+    let fake = NoDispatchProof {
         correlation: corr.clone(),
+        confirmation_digest: None,
+        rejection_digest: Some(d(90)),
         intent_digest: None,
+        start_evidence_digest: None,
         evidence: EvidenceKind::NeverEnqueued,
         evidence_digest: d(80),
+        stopped_custody_rev: 4,
+        stopped_ms: NOW,
     };
-    assert!(g.never_enqueued(&proof, &[0; 64]).is_err());
     assert!(g
-        .read_worker_settlement(&corr, &mut gate)
-        .unwrap()
-        .is_none());
-    let signature = key(30)
-        .sign(&control_message(ControlRole::SupervisorNeverEnqueued, GRID, &proof).unwrap())
-        .to_bytes();
-    let receipt = g.never_enqueued(&proof, &signature).unwrap();
-    let expected = SettlementReadback {
-        receipt,
-        proof: ReleaseProof::NeverDispatched(proof),
+        .settle(
+            ReleaseProof::NeverDispatched(support::control(
+                ControlBody::NoDispatchProof(fake),
+                h.placement.host,
+                NOW,
+                NOW + 200
+            )),
+            None
+        )
+        .is_err());
+    assert_eq!(g.cancellation_requests().unwrap(), vec![corr.clone()]);
+    c.set(NOW + 5000);
+    let now = NOW + 5000;
+    let b = support::recovery(&h, now, None, None);
+    let mut tr = support::Fence {
+        calls: 0,
+        now,
+        response: None,
     };
-    let mut gate = ReadGate::new(
-        &t.store(),
-        1,
-        ReadScope::WorkerSettlement(corr.clone()),
-        NOW,
-    );
     assert_eq!(
-        g.read_worker_settlement(&corr, &mut gate).unwrap(),
+        g.fence_never_confirmed(&b, &original_secret(&t, &h), &mut tr)
+            .unwrap(),
+        ConfirmationOutcome::NeverConfirmed
+    );
+    let ControlBody::NodeConfirmation(n) = tr.response.unwrap().message.body else {
+        panic!()
+    };
+    let proof = ReleaseProof::NeverDispatched(support::control(
+        ControlBody::NoDispatchProof(NoDispatchProof {
+            correlation: corr.clone(),
+            confirmation_digest: None,
+            rejection_digest: Some(digest(&n).unwrap()),
+            intent_digest: None,
+            start_evidence_digest: None,
+            evidence: EvidenceKind::NeverEnqueued,
+            evidence_digest: d(80),
+            stopped_custody_rev: n.committed_custody_rev,
+            stopped_ms: now,
+        }),
+        h.placement.host,
+        now,
+        now + 200,
+    ));
+    let mut wrong = proof.clone();
+    if let ReleaseProof::NeverDispatched(ref mut p) = wrong {
+        p.signature.0 .0[0] ^= 1;
+    }
+    assert!(g.settle(wrong, None).is_err());
+    let receipt = g.settle(proof.clone(), None).unwrap();
+    let expected = SettlementReadback { receipt, proof };
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerSettlement(corr), now);
+    assert_eq!(
+        g.read_worker_settlement(&expected.proof.correlation().unwrap().clone(), &mut gate)
+            .unwrap(),
         Some(expected)
     );
     assert!(g.cancellation_requests().unwrap().is_empty());
@@ -815,43 +888,44 @@ fn f1_no_dispatch_requires_positive_original_proof_and_preserves_uncertainty() {
 #[test]
 fn f1_denied_or_expired_read_gate_and_monotonic_deadline_fail_closed() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     let handle = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
-    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(handle.clone()), NOW);
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerNode(handle.clone()), NOW);
     gate.omit = true;
-    assert!(g.observe_idle(&handle, &mut gate).is_err());
-    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(handle.clone()), NOW);
+    assert!(g.observe_node(&handle, &mut gate).is_err());
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerNode(handle.clone()), NOW);
     gate.deny_second = true;
-    assert!(g.observe_idle(&handle, &mut gate).is_err());
-    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(handle.clone()), NOW);
+    assert!(g.observe_node(&handle, &mut gate).is_err());
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerNode(handle.clone()), NOW);
     gate.deny_after = true;
-    assert!(g.observe_idle(&handle, &mut gate).is_err());
-    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(handle.clone()), NOW);
+    assert!(g.observe_node(&handle, &mut gate).is_err());
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerNode(handle.clone()), NOW);
     gate.time.observed_ms = NOW - 1;
-    assert!(g.observe_idle(&handle, &mut gate).is_err());
-    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(handle.clone()), NOW);
+    assert!(g.observe_node(&handle, &mut gate).is_err());
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerNode(handle.clone()), NOW);
     gate.second_time = Some(ReadTime {
         observed_ms: NOW,
         expires_ms: NOW + 10,
     });
     gate.after_mono = Some((c.clone(), 10));
-    assert!(g.observe_idle(&handle, &mut gate).is_err());
-    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerIdle(handle.clone()), NOW);
+    assert!(g.observe_node(&handle, &mut gate).is_err());
+    let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerNode(handle.clone()), NOW);
     gate.after_clock = Some((c.clone(), NOW + 50));
-    assert!(g.observe_idle(&handle, &mut gate).is_err());
+    assert!(g.observe_node(&handle, &mut gate).is_err());
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
     let hold = held(g.admit(&a, &ga, &pa).unwrap());
     let corr = LeaseCorrelation::from_hold(&hold).unwrap();
+    confirm_refresh(&mut g, &a, &ga, &hold, NOW + 50);
     g.dispatch_once(&a, &ga, &mut SimTransport::default())
         .unwrap();
     let before = std::fs::read(t.store().join("state.v1")).unwrap();
-    c.mono.set(510);
+    c.mono.set(10 + (pa.body.dispatch_deadline_ms - (NOW + 50)));
     let mut gate = ReadGate::new(&t.store(), 1, ReadScope::WorkerHeld(corr.clone()), NOW + 50);
-    assert!(g.observe_held(&handle, &corr, &mut gate).is_err());
+    assert!(g.observe_held(&corr, &mut gate).is_err());
     assert_eq!(std::fs::read(t.store().join("state.v1")).unwrap(), before);
     g.watchdog().unwrap();
     assert_eq!(g.cancellation_requests().unwrap(), vec![corr]);
@@ -860,7 +934,7 @@ fn f1_denied_or_expired_read_gate_and_monotonic_deadline_fail_closed() {
 #[test]
 fn f1_readback_detects_in_process_snapshot_replacement_and_poisons() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
@@ -931,7 +1005,7 @@ fn f1_r2_all_outer_gate_exits_check_durable_custody_before_effects() {
         R2GateExit::SuppressedCallbackError,
     ] {
         let t = Temp::new();
-        let r = registry();
+        let r = registry(&t);
         let c = ManualClock::new();
         let mut g = create(&t.store(), &r, &c);
         register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
@@ -977,7 +1051,7 @@ fn f1_r2_all_outer_gate_exits_check_durable_custody_before_effects() {
 fn f1_r2_ordinary_denial_is_not_poison_and_expiry_still_closes_before_effect() {
     for expire in [false, true] {
         let t = Temp::new();
-        let r = registry();
+        let r = registry(&t);
         let c = ManualClock::new();
         let mut g = create(&t.store(), &r, &c);
         register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
@@ -1016,6 +1090,7 @@ fn f1_r2_ordinary_denial_is_not_poison_and_expiry_still_closes_before_effect() {
                 Err(GridError::Unauthorized)
             ));
             assert_eq!(std::fs::read(&path).unwrap(), before);
+            confirm_refresh(&mut g, &a, &ga, &hold, NOW);
             g.dispatch_once(&a, &ga, &mut tr).unwrap();
             assert_eq!(tr.calls, 1);
         }
@@ -1031,9 +1106,9 @@ fn f1_r2_write_snapshot(path: &Path, disk: &serde_json::Value) -> Vec<u8> {
 }
 
 #[test]
-fn f1_r2_v2_runtime_deadline_zero_without_intent_rejected() {
+fn f1_runtime_deadline_field_without_intent_rejected() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
@@ -1059,35 +1134,45 @@ fn f1_r2_v2_runtime_deadline_zero_without_intent_rejected() {
 }
 
 #[test]
-fn f1_r2_v2_runtime_deadline_above_intent_rejected_equal_allowed() {
+fn f1_execution_cap_exactly_bound_to_intent_and_start() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
-    let pa = propose(&mut g, &a, &ga);
+    let mut ctx = context("domain-a", Purpose::Admission);
+    ctx.validity.expires_ms = NOW + 500;
+    let pa = signed_admission(g.propose(&a, &ga, ctx).unwrap());
     let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    confirm_refresh(&mut g, &a, &ga, &hold, NOW);
     let mut tr = SimTransport::default();
     g.dispatch_once(&a, &ga, &mut tr).unwrap();
     let intent = tr.intent.unwrap();
+    assert_eq!(intent.max_execution_ms, Some(500));
     drop(g);
     let path = t.store().join("state.v1");
     let bytes = std::fs::read(&path).unwrap();
     let mut disk: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
-    disk["rows"][0]["runtime_deadline_ms"] = (intent.dispatch_deadline_ms + 1).into();
+    // The current wire rejects zero caps; a positive cap is independent of Dd.
+    let mut impossible = intent.clone();
+    impossible.max_execution_ms = Some(0);
+    assert!(encode(&impossible).is_err());
+    // Rechecksum a valid intent frame with a changed binding to the signed start.
+    let mut wrong = intent.clone();
+    wrong.max_execution_ms = Some(499);
+    disk["rows"][0]["intent"] = serde_json::json!(encode(&wrong).unwrap());
     let exact = f1_r2_write_snapshot(&path, &disk);
     r.revision = 2;
     r.confirmed_through_ms = NOW + 10_000;
     c.set(NOW + 10_000);
     assert!(matches!(
         reopen(&t.store(), r.clone(), c.clone(), NOW + 10_000),
-        Err(GridError::Corrupt)
+        Err(GridError::Corrupt | GridError::Core(loxi_core::Error::Binding))
     ));
     assert_eq!(std::fs::read(&path).unwrap(), exact);
-    disk["rows"][0]["runtime_deadline_ms"] = intent.dispatch_deadline_ms.into();
-    f1_r2_write_snapshot(&path, &disk);
+    std::fs::write(&path, &bytes).unwrap();
     let mut g = reopen(&t.store(), r, c, NOW + 10_000).unwrap();
     let mut gate = ReadGate::new(&t.store(), 2, owner_scope(&a, &ga), NOW + 10_000);
     let v = g.read_owner(&a, &ga, &mut gate).unwrap().unwrap();
@@ -1107,30 +1192,41 @@ fn f1_r2_v2_runtime_deadline_above_intent_rejected_equal_allowed() {
 }
 
 #[test]
-fn f1_r2_v2_receipt_after_durable_commit_rejected_equal_original_preserved() {
+fn f1_receipt_after_durable_commit_rejected_equal_original_preserved() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
-    let h = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let _h = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
     let hold = held(g.admit(&a, &ga, &pa).unwrap());
-    g.dispatch_once(&a, &ga, &mut SimTransport::default())
+    confirm_refresh(&mut g, &a, &ga, &hold, NOW);
+    let mut tr = SimTransport::default();
+    g.dispatch_once(&a, &ga, &mut tr).unwrap();
+    g.record_barrier(tr.barrier.as_ref().unwrap(), None)
         .unwrap();
-    let ack = ack_for(&hold);
-    let (ws, ss) = ack_signatures(8, &ack);
-    let receipt = g.ack(&h, &ack, &ws, &ss).unwrap();
+    let ack = ack_for(
+        &hold,
+        tr.intent.as_ref().unwrap(),
+        tr.barrier.as_ref().unwrap(),
+        NOW,
+    );
+    let proof = signed_ack(ack.clone(), NOW);
+    let receipt = g.settle(proof.clone(), None).unwrap();
     drop(g);
     let path = t.store().join("state.v1");
     let bytes = std::fs::read(&path).unwrap();
     let mut disk: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
     let last = disk["last_ms"].as_u64().unwrap();
-    assert_eq!(receipt.settled_ms, last);
-    let mut future = receipt.clone();
-    future.settled_ms = last + 1;
-    disk["rows"][0]["receipt"] = serde_json::json!(encode(&future).unwrap());
+    let ControlBody::SettlementReceipt(body) = &receipt.message.body else {
+        panic!()
+    };
+    assert_eq!(body.settled_ms, last);
+    // All original signed receipt bytes and the replay index are kept, but
+    // the durable journal clock is artificially behind the settlement.
+    disk["last_ms"] = (last - 1).into();
     let exact = f1_r2_write_snapshot(&path, &disk);
     r.revision = 2;
     r.confirmed_through_ms = NOW + 10_000;
@@ -1151,7 +1247,7 @@ fn f1_r2_v2_receipt_after_durable_commit_rejected_equal_original_preserved() {
             .settlement,
         Some(SettlementReadback {
             receipt,
-            proof: ReleaseProof::Ack(ack)
+            proof: proof.clone()
         })
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -1160,7 +1256,7 @@ fn f1_r2_v2_receipt_after_durable_commit_rejected_equal_original_preserved() {
 #[test]
 fn f1_independent_checkpoint_rejects_valid_old_snapshot_across_restart() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
@@ -1190,7 +1286,7 @@ fn f1_independent_checkpoint_rejects_valid_old_snapshot_across_restart() {
 #[test]
 fn f1_legacy_snapshot_and_missing_original_proof_fail_closed() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
     let g = create(&t.store(), &r, &c);
     drop(g);
@@ -1209,19 +1305,27 @@ fn f1_legacy_snapshot_and_missing_original_proof_fail_closed() {
     assert_eq!(std::fs::read(path).unwrap(), legacy);
 
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
-    let h = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let _h = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
     let hold = held(g.admit(&a, &ga, &pa).unwrap());
-    g.dispatch_once(&a, &ga, &mut SimTransport::default())
+    confirm_refresh(&mut g, &a, &ga, &hold, NOW);
+    let mut tr = SimTransport::default();
+    g.dispatch_once(&a, &ga, &mut tr).unwrap();
+    g.record_barrier(tr.barrier.as_ref().unwrap(), None)
         .unwrap();
-    let ack = ack_for(&hold);
-    let (ws, ss) = ack_signatures(8, &ack);
-    g.ack(&h, &ack, &ws, &ss).unwrap();
+    let ack = ack_for(
+        &hold,
+        tr.intent.as_ref().unwrap(),
+        tr.barrier.as_ref().unwrap(),
+        NOW,
+    );
+    let proof = signed_ack(ack.clone(), NOW);
+    g.settle(proof.clone(), None).unwrap();
     drop(g);
     let path = t.store().join("state.v1");
     let bytes = std::fs::read(&path).unwrap();
@@ -1233,7 +1337,7 @@ fn f1_legacy_snapshot_and_missing_original_proof_fail_closed() {
     conflicting.result = Some(d(92));
     for proof in [
         serde_json::Value::Null,
-        serde_json::json!({"Ack": encode(&conflicting).unwrap()}),
+        serde_json::json!(encode(signed_ack(conflicting.clone(), NOW).signed()).unwrap()),
     ] {
         let mut corrupted = disk.clone();
         corrupted["rows"][0]["proof"] = proof;
@@ -1248,14 +1352,15 @@ fn f1_legacy_snapshot_and_missing_original_proof_fail_closed() {
 #[test]
 fn f1_recovered_receipt_is_original_and_revoked_readers_fail_closed() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
-    let h = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let _h = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
     let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    confirm_refresh(&mut g, &a, &ga, &hold, NOW);
     let mut tr = SimTransport {
         fail: true,
         ..Default::default()
@@ -1275,38 +1380,25 @@ fn f1_recovered_receipt_is_original_and_revoked_readers_fail_closed() {
     assert_eq!(historical.entry.state, TaskState::Unknown);
     assert_eq!(historical.correlation, Some(corr.clone()));
     assert!(historical.settlement.is_none());
-    let body = RecoveryBinding {
-        context: context("domain-a", Purpose::Recovery),
-        key: corr.key.clone(),
-        lease: corr.lease,
-        worker: corr.worker,
-        epoch: corr.epoch,
-        report: corr.report,
-        connection: corr.connection,
-        admission_digest: corr.admission_digest,
-        resources_digest: corr.resources_digest,
-        fence: corr.fence,
-        proof_digest: hold.recovery_commitment,
-    };
-    let binding = SignedRecoveryBinding {
-        signature: sign(&body),
-        body,
-    };
-    let proof = Reconciliation {
-        correlation: corr.clone(),
-        recovery_binding_digest: digest(&binding.body).unwrap(),
-        recovery_commitment: hold.recovery_commitment,
-        evidence: EvidenceKind::RecoveredStopped,
-        evidence_digest: d(60),
-    };
-    let sig = key(30)
-        .sign(&control_message(ControlRole::SupervisorRecovery, GRID, &proof).unwrap())
-        .to_bytes();
-    let receipt = g
-        .reconcile(&binding, &proof, &tr.secret.unwrap(), &sig)
+    let secret = original_secret(&t, &hold);
+    let b0 = support::recovery(
+        &hold,
+        NOW + 10_000,
+        Some(tr.intent.as_ref().unwrap().confirmation_digest),
+        Some(digest(tr.intent.as_ref().unwrap()).unwrap()),
+    );
+    g.record_barrier(tr.barrier.as_ref().unwrap(), Some((&b0, &secret)))
         .unwrap();
+    let (binding, proof) = recovery_proof(
+        &hold,
+        tr.intent.as_ref().unwrap(),
+        tr.barrier.as_ref().unwrap(),
+        NOW + 10_000,
+    );
+    let secret = original_secret(&t, &hold);
+    let receipt = g.settle(proof.clone(), Some((&binding, &secret))).unwrap();
     let expected = SettlementReadback {
-        proof: ReleaseProof::Recovery(proof),
+        proof: proof.clone(),
         receipt,
     };
     let mut gate = ReadGate::new(&t.store(), 2, owner_scope(&a, &ga), NOW + 10_000);
@@ -1329,11 +1421,11 @@ fn f1_recovered_receipt_is_original_and_revoked_readers_fail_closed() {
         ReadScope::WorkerHeld(corr.clone()),
         NOW + 10_000,
     );
-    assert!(g.observe_held(&h, &corr, &mut live).is_err());
+    assert!(g.observe_held(&corr, &mut live).is_err());
     r.revision = 3;
     r.owners.clear();
     r.workers.remove(&worker_id(8));
-    g.replace_registry(r).unwrap();
+    replace(&mut g, r).unwrap();
     let before = std::fs::read(t.store().join("state.v1")).unwrap();
     let mut gate = ReadGate::new(&t.store(), 3, owner_scope(&a, &ga), NOW + 10_000);
     let mut worker_gate = ReadGate::new(
@@ -1350,16 +1442,22 @@ fn f1_recovered_receipt_is_original_and_revoked_readers_fail_closed() {
 struct SimTransport {
     calls: usize,
     fail: bool,
-    secret: Option<[u8; 32]>,
     intent: Option<DispatchIntent>,
+    barrier: Option<SignedControl>,
     path: Option<PathBuf>,
 }
 impl Transport for SimTransport {
     fn enqueue(&mut self, a: Assignment<'_>) -> std::result::Result<(), ()> {
         self.calls += 1;
-        self.secret = Some(*a.recovery_secret);
+
         self.intent = Some(a.intent.clone());
-        assert_eq!(a.hold.lease, a.intent.lease);
+        self.barrier = Some(support::barrier_for(
+            a.task,
+            a.intent,
+            a.start,
+            a.intent.intent_ms,
+        ));
+        assert_eq!(a.hold.lease, a.intent.correlation.lease);
         if let Some(path) = &self.path {
             let bytes = std::fs::read(path.join("state.v1")).unwrap();
             let disk: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
@@ -1383,26 +1481,78 @@ impl Transport for SimTransport {
 #[test]
 fn competition_across_domains_atomic_tombstone_and_late_ack() {
     let temp = Temp::new();
-    let r = registry();
+    let mut r = registry(&temp);
     let c = ManualClock::new();
+    let custody = std::sync::Arc::new(support::Custody {
+        dir: temp.0.join("external-recovery"),
+        mode: std::sync::atomic::AtomicU8::new(0),
+    });
+    let mut fa = fixture_for_worker(8, "domain-a");
+    let fb = support::fixture_for("domain-b", "execute", 8, 3, 28);
+    let other = support::registry(&fb, custody);
+    let w = r.workers.get_mut(&worker_id(8)).unwrap();
+    let bw = &other.workers[&worker_id(8)];
+    w.domains.extend(bw.domains.clone());
+    w.executors.extend(bw.executors.clone());
+    w.executions.extend(bw.executions.clone());
+    w.provider_policy
+        .rules
+        .0
+        .extend(bw.provider_policy.rules.0.clone());
+    w.provider_policy.rules.0.sort_by_key(|r| {
+        (
+            r.operation.clone(),
+            r.module.clone(),
+            r.profile.schema.clone(),
+            r.profile.identity,
+            r.executor,
+        )
+    });
+    let pd = digest(&w.provider_policy).unwrap();
+    for e in &mut w.executors {
+        e.policy_digest = pd;
+    }
+    for x in &mut w.executions {
+        let ControlBody::ExecutionAuthorization(mut a) = x.authorization.message.body.clone()
+        else {
+            panic!()
+        };
+        a.node_policy_digest = pd;
+        a.descriptor_digest = digest(
+            w.executors
+                .iter()
+                .find(|e| e.executor == a.executor)
+                .unwrap(),
+        )
+        .unwrap();
+        x.provision.descriptor_digest = a.descriptor_digest;
+        a.provision_digest = digest(&x.provision).unwrap();
+        x.authorization = support::control(
+            ControlBody::ExecutionAuthorization(a),
+            w.inventory.host,
+            NOW,
+            30_000,
+        );
+    }
+    fa.snapshot.node_policy_digest = pd;
+    r.workers.remove(&worker_id(9));
     let mut g = create(&temp.store(), &r, &c);
-    let h8 = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
-    let _h9 = register(&mut g, &r.workers[&worker_id(9)], 9, 41, false, true);
+    register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
     let a = task("domain-a", 1);
     let b = task("domain-b", 2);
     let ga = signed_grant(&a, 1);
     let gb = signed_grant(&b, 2);
     let before = std::fs::read(temp.store().join("state.v1")).unwrap();
     assert_eq!(g.catalogue(&a, &ga).unwrap().len(), 1);
-    let pa = propose(&mut g, &a, &ga);
-    let pb = propose(&mut g, &b, &gb);
     assert_eq!(
         std::fs::read(temp.store().join("state.v1")).unwrap(),
         before
     );
-    assert_ne!(pa.body.worker, pb.body.worker);
-    assert!(pa.body.resources.overlaps(&pb.body.resources));
-    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    let pa = propose(&mut g, &a, &ga);
+    let pb = propose(&mut g, &b, &gb);
+    assert_eq!(pa.body.placement.host, pb.body.placement.host);
+    assert_eq!(pa.body.resources, pb.body.resources);
+    let h = held(g.admit(&a, &ga, &pa).unwrap());
     assert_eq!(g.admit(&b, &gb, &pb).unwrap(), AdmissionOutcome::Denied);
     assert_eq!(
         g.admit(&b, &gb, &pb).unwrap(),
@@ -1411,62 +1561,90 @@ fn competition_across_domains_atomic_tombstone_and_late_ack() {
     assert_eq!(g.entry(&b, &gb).unwrap().unwrap().state, TaskState::Failed);
     assert!(g.catalogue(&b, &gb).unwrap().is_empty());
     assert_eq!(
-        g.consume_existing(&b, &signed_grant(&b, 3)).unwrap(),
+        replay_existing(&mut g, &b, &signed_grant(&b, 3), &pb).unwrap(),
         AdmissionOutcome::Existing
     );
     let mut changed = b.clone();
     changed.requirement.inputs.0[0].content = d(99);
     assert_eq!(
-        g.consume_existing(&changed, &signed_grant(&changed, 4))
-            .unwrap(),
+        replay_existing(&mut g, &changed, &signed_grant(&changed, 4), &pb).unwrap(),
         AdmissionOutcome::Conflict
     );
+    let mut cf = support::Confirm {
+        calls: 0,
+        response: None,
+        now: NOW,
+        fail: false,
+    };
+    g.confirm_once(&a, &ga, &mut cf).unwrap();
+    let mut snap = fa.snapshot.clone();
+    snap.seq = 41;
+    snap.custody_rev = 2;
+    support::add_charge(&mut snap, &h, ChargeState::Confirmed);
+    let ch = g.challenge(worker_id(8)).unwrap();
+    let (rep, ann, snap) =
+        registration_parts(&ch, &fa, snap, NOW, &r.workers[&worker_id(8)].executors);
+    g.register(&ch, &rep, ann, snap).unwrap();
     let mut tr = SimTransport {
         path: Some(temp.store()),
         ..Default::default()
     };
     g.dispatch_once(&a, &ga, &mut tr).unwrap();
-    assert_eq!(tr.calls, 1);
     assert!(g.dispatch_once(&a, &ga, &mut tr).is_err());
     assert_eq!(tr.calls, 1);
-    let ack = ack_for(&hold);
-    let (ws, ss) = ack_signatures(8, &ack);
-    let mut wrong = ack.clone();
-    wrong.correlation.epoch = EpochId([99; 16]);
-    let (wrong_w, wrong_s) = ack_signatures(8, &wrong);
-    assert!(g.ack(&h8, &wrong, &wrong_w, &wrong_s).is_err());
-    assert!(g.ack(&h8, &ack, &ws, &[0; 64]).is_err());
-    let no = NoDispatchProof {
-        correlation: ack.correlation.clone(),
-        intent_digest: Some(digest(tr.intent.as_ref().unwrap()).unwrap()),
-        evidence: EvidenceKind::NeverEnqueued,
-        evidence_digest: d(80),
-    };
-    let no_sig = key(30)
-        .sign(&control_message(ControlRole::SupervisorNeverEnqueued, GRID, &no).unwrap())
-        .to_bytes();
-    assert!(
-        g.never_enqueued(&no, &no_sig).is_err(),
-        "known enqueue contradicts no-enqueue"
+    g.record_barrier(tr.barrier.as_ref().unwrap(), None)
+        .unwrap();
+    let ack = ack_for(
+        &h,
+        tr.intent.as_ref().unwrap(),
+        tr.barrier.as_ref().unwrap(),
+        NOW,
     );
-    let receipt = g.ack(&h8, &ack, &ws, &ss).unwrap();
+    let mut wrong = ack.clone();
+    wrong.correlation.placement.epoch = EpochId([99; 16]);
+    assert!(g.settle(signed_ack(wrong, NOW), None).is_err());
+    let valid = signed_ack(ack, NOW);
+    let mut bad = valid.signed().clone();
+    bad.signature.0 .0[0] ^= 1;
+    assert!(g.settle(ReleaseProof::Ack(bad), None).is_err());
+    let receipt = g.settle(valid.clone(), None).unwrap();
+    assert!(g.settle(valid.clone(), None).is_err());
+    let mut snap = fa.snapshot.clone();
+    snap.seq = 42;
+    snap.custody_rev = 4;
+    let ch = g.challenge(worker_id(8)).unwrap();
+    let (rep, ann, snap) =
+        registration_parts(&ch, &fa, snap, NOW, &r.workers[&worker_id(8)].executors);
+    g.register(&ch, &rep, ann, snap).unwrap();
     let next = task("domain-b", 5);
     let gn = signed_grant(&next, 5);
     let pn = propose(&mut g, &next, &gn);
-    let next_hold = held(g.admit(&next, &gn, &pn).unwrap());
-    assert!(next_hold.fence > hold.fence);
-    assert_eq!(g.ack(&h8, &ack, &ws, &ss).unwrap(), receipt);
-    assert!(g.catalogue(&a, &ga).unwrap().is_empty());
-    assert_eq!(g.entry(&next, &gn).unwrap().unwrap().state, TaskState::Held);
+    let h2 = held(g.admit(&next, &gn, &pn).unwrap());
+    assert!(h2.fence > h.fence);
+    assert!(g.settle(valid.clone(), None).is_err());
+    let corr = LeaseCorrelation::from_hold(&h).unwrap();
+    let mut gate = ReadGate::new(
+        &temp.store(),
+        1,
+        ReadScope::WorkerSettlement(corr.clone()),
+        NOW,
+    );
     assert_eq!(
-        g.consume_existing(&b, &signed_grant(&b, 6)).unwrap(),
-        AdmissionOutcome::Existing
+        g.read_worker_settlement(&corr, &mut gate).unwrap(),
+        Some(SettlementReadback {
+            proof: valid,
+            receipt
+        })
+    );
+    assert_eq!(
+        g.entry(&next, &gn).unwrap().unwrap().state,
+        TaskState::Pending
     );
 }
 #[test]
 fn global_issuer_jti_not_partitioned_by_domain() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
@@ -1485,26 +1663,32 @@ fn global_issuer_jti_not_partitioned_by_domain() {
     assert!(g.entry(&b, &gb).unwrap().is_none());
 }
 #[test]
-fn deterministic_exact_profile_hard_and_soft() {
+fn deterministic_exact_profile_without_ranking() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
-    r.workers.insert(worker_id(9), worker(9, "domain-a", 6));
-    r.workers.insert(worker_id(10), worker(10, "domain-a", 7));
-    r.supervisors.insert(worker_id(10), key(32).verifying_key());
+    let custody = std::sync::Arc::new(support::Custody {
+        dir: t.0.join("external-recovery"),
+        mode: std::sync::atomic::AtomicU8::new(0),
+    });
+    for n in [9, 10] {
+        let f = fixture_for_worker(n, "domain-a");
+        let x = support::registry(&f, custody.clone());
+        r.workers.extend(x.workers);
+        r.control_keys.extend(x.control_keys);
+    }
     let mut g = create(&t.store(), &r, &c);
-    register(&mut g, &r.workers[&worker_id(10)], 10, 42, true, false);
-    register(&mut g, &r.workers[&worker_id(9)], 9, 41, true, true);
+    register(&mut g, &r.workers[&worker_id(10)], 10, 42, false, false);
+    register(&mut g, &r.workers[&worker_id(9)], 9, 41, false, true);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
-    assert_eq!(propose(&mut g, &a, &ga).body.worker, worker_id(9));
-    let mut without = a.clone();
-    without.requirement.affinities = List(vec![]);
-    let gw = signed_grant(&without, 2);
-    assert_eq!(propose(&mut g, &without, &gw).body.worker, worker_id(8));
+    let offers = g.catalogue(&a, &ga).unwrap();
+    assert_eq!(offers.len(), 2);
+    assert!(offers.iter().all(|o| o.profile == a.requirement.profile));
+    assert_eq!(propose(&mut g, &a, &ga).body.placement.worker, worker_id(8)); // stable deterministic enumeration, no ranking
     let mut impossible = a.clone();
-    impossible.requirement.resources.minimum.0[0].amount = 2000;
+    impossible.requirement.resources.axes.0[0].min = 2000;
     let gi = signed_grant(&impossible, 3);
     assert!(g.catalogue(&impossible, &gi).unwrap().is_empty());
     let mut absent = a.clone();
@@ -1515,29 +1699,30 @@ fn deterministic_exact_profile_hard_and_soft() {
 #[test]
 fn auth_malformed_proposal_and_wrong_roles_fail_closed() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
+    let f = fixture_for_worker(8, "domain-a");
     let challenge = g.challenge(worker_id(8)).unwrap();
-    let ann = announce(&r.workers[&worker_id(8)], 8, 40, false, true);
+    let (report, ann, snap) = registration_parts(
+        &challenge,
+        &f,
+        f.snapshot.clone(),
+        NOW,
+        &[f.executor.clone()],
+    );
+    let mut wrong = report.clone();
+    wrong.signature.0 .0[0] ^= 1;
     assert!(g
-        .register(
-            &challenge,
-            ann.clone(),
-            &key(9)
-                .sign(&registration_message(&challenge, &ann).unwrap())
-                .to_bytes()
-        )
+        .register(&challenge, &wrong, ann.clone(), snap.clone())
         .is_err());
-    let sig = key(8)
-        .sign(&registration_message(&challenge, &ann).unwrap())
-        .to_bytes();
-    let handle = g.register(&challenge, ann.clone(), &sig).unwrap();
-    assert!(g.register(&challenge, ann, &sig).is_err());
-    assert!(g.heartbeat(&handle, 1, &[0; 64]).is_err());
-    let heartbeat = key(8).sign(&heartbeat_message(GRID, &handle, 1)).to_bytes();
-    g.heartbeat(&handle, 1, &heartbeat).unwrap();
-    assert!(g.heartbeat(&handle, 1, &heartbeat).is_err());
+    let wrong_role = support::signed(report.message.clone(), 9);
+    assert!(g
+        .register(&challenge, &wrong_role, ann.clone(), snap.clone())
+        .is_err());
+    g.register(&challenge, &report, ann.clone(), snap.clone())
+        .unwrap();
+    assert!(g.register(&challenge, &report, ann, snap).is_err());
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let mut invalid = ga.clone();
@@ -1549,62 +1734,52 @@ fn auth_malformed_proposal_and_wrong_roles_fail_closed() {
     assert!(g.catalogue(&a, &wrong).is_err());
     let pa = propose(&mut g, &a, &ga);
     let mut foreign = pa.body.clone();
-    foreign.epoch = EpochId([99; 16]);
+    foreign.placement.epoch = EpochId([99; 16]);
     let foreign = signed_admission(foreign);
     assert!(g.admit(&a, &ga, &foreign).is_err());
     let mut frame = encode(&a).unwrap();
     frame.push(0);
     assert!(matches!(
-        g.admit_frames(&frame, &encode(&ga).unwrap(), &encode(&pa).unwrap()),
-        Err(GridError::Core(loxi_core::Error::Trailing))
+        decode::<TaskRequest>(&frame),
+        Err(loxi_core::Error::Trailing)
     ));
     let mut frame = encode(&ga).unwrap();
-    frame[5] = 2;
-    assert!(g
-        .admit_frames(&encode(&a).unwrap(), &frame, &encode(&pa).unwrap())
-        .is_err());
+    frame[5] ^= 0xff;
+    assert!(decode::<SignedOwnerGrant>(&frame).is_err());
     held(
-        g.admit_frames(
-            &encode(&a).unwrap(),
-            &encode(&ga).unwrap(),
-            &encode(&pa).unwrap(),
+        g.admit(
+            &decode(&encode(&a).unwrap()).unwrap(),
+            &decode(&encode(&ga).unwrap()).unwrap(),
+            &decode(&encode(&pa).unwrap()).unwrap(),
         )
         .unwrap(),
     );
 }
 #[test]
-fn report_freshness_heartbeat_expiry_and_clock_regression() {
+fn report_freshness_authenticated_refresh_expiry_and_clock_regression() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
-    let h = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
-    c.set(NOW + 1000);
+    c.set(NOW + 5000);
     assert!(g.catalogue(&a, &ga).unwrap().is_empty());
-    let sig = key(8).sign(&heartbeat_message(GRID, &h, 1)).to_bytes();
-    g.heartbeat(&h, 1, &sig).unwrap();
+    // Only new authenticated advancing NodeReport can refresh.
+    register(&mut g, &r.workers[&worker_id(8)], 8, 41, false, true);
     assert_eq!(g.catalogue(&a, &ga).unwrap().len(), 1);
-    c.set(NOW + 5000);
-    let sig = key(8).sign(&heartbeat_message(GRID, &h, 2)).to_bytes();
-    g.heartbeat(&h, 2, &sig).unwrap();
-    assert!(
-        g.catalogue(&a, &ga).unwrap().is_empty(),
-        "heartbeat cannot refresh report"
-    );
-    c.set(NOW + 4999);
+    c.set(NOW + 9999);
+    assert_eq!(g.catalogue(&a, &ga).unwrap().len(), 1);
+    c.set(NOW + 9998);
     assert!(g.catalogue(&a, &ga).is_err());
-    c.set(NOW + 5000);
-    assert!(
-        g.catalogue(&a, &ga).is_err(),
-        "clock rollback latches trust closed"
-    );
+    c.set(NOW + 9999);
+    assert!(g.catalogue(&a, &ga).is_err());
 }
 #[test]
 fn post_flush_expiry_never_enqueues_and_keeps_hold() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
@@ -1612,8 +1787,9 @@ fn post_flush_expiry_never_enqueues_and_keeps_hold() {
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
-    held(g.admit(&a, &ga, &pa).unwrap());
-    c.queue([NOW, NOW, NOW, pa.body.dispatch_deadline_ms]);
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    confirm_refresh(&mut g, &a, &ga, &hold, NOW);
+    c.queue([NOW, NOW, pa.body.dispatch_deadline_ms]);
     let mut tr = SimTransport::default();
     assert!(g.dispatch_once(&a, &ga, &mut tr).is_err());
     assert_eq!(tr.calls, 0);
@@ -1625,14 +1801,14 @@ fn post_flush_expiry_never_enqueues_and_keeps_hold() {
     );
     assert_eq!(g.entry(&a, &ga).unwrap().unwrap().state, TaskState::Unknown);
     assert_eq!(g.cancellation_requests().unwrap().len(), 1);
-    let b = task("domain-b", 2);
+    let b = task("domain-a", 2);
     let gb = signed_grant(&b, 2);
     assert!(g.catalogue(&b, &gb).unwrap().is_empty());
 }
 #[test]
 fn registry_revocation_and_stale_snapshot_block_new_effects() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
@@ -1643,7 +1819,7 @@ fn registry_revocation_and_stale_snapshot_block_new_effects() {
     let mut next = r.clone();
     next.revision = 2;
     next.owners.clear();
-    g.replace_registry(next.clone()).unwrap();
+    replace(&mut g, next.clone()).unwrap();
     assert!(g.entry(&a, &ga).is_err());
     let mut tr = SimTransport::default();
     assert!(g.dispatch_once(&a, &ga, &mut tr).is_err());
@@ -1652,21 +1828,21 @@ fn registry_revocation_and_stale_snapshot_block_new_effects() {
     let mut revoked_readd = r.clone();
     revoked_readd.revision = 3;
     assert!(
-        g.replace_registry(revoked_readd).is_err(),
+        replace(&mut g, revoked_readd).is_err(),
         "revoked session cannot reappear"
     );
     assert!(g.catalogue(&a, &ga).is_err());
     next.revision = 4;
     next.confirmed_through_ms = NOW - 1;
     assert!(
-        g.replace_registry(next).is_err(),
+        replace(&mut g, next).is_err(),
         "regressive watermark rejected"
     );
 }
 #[test]
 fn cancel_disconnect_watchdog_do_not_free_and_no_dispatch_after_cancel() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     let handle = register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
@@ -1674,7 +1850,8 @@ fn cancel_disconnect_watchdog_do_not_free_and_no_dispatch_after_cancel() {
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
-    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    let h = held(g.admit(&a, &ga, &pa).unwrap());
+    let corr = LeaseCorrelation::from_hold(&h).unwrap();
     g.cancel(&a, &ga).unwrap();
     assert_eq!(
         g.entry(&a, &ga).unwrap().unwrap().state,
@@ -1682,46 +1859,33 @@ fn cancel_disconnect_watchdog_do_not_free_and_no_dispatch_after_cancel() {
     );
     let mut tr = SimTransport::default();
     assert!(g.dispatch_once(&a, &ga, &mut tr).is_err());
+    assert_eq!(tr.calls, 0);
     g.disconnect(&handle).unwrap();
     assert_eq!(g.entry(&a, &ga).unwrap().unwrap().state, TaskState::Unknown);
-    assert!(g.challenge(worker_id(8)).is_err());
+    assert_eq!(g.cancellation_requests().unwrap(), vec![corr]);
     let b = task("domain-b", 2);
     let gb = signed_grant(&b, 2);
-    assert!(g.catalogue(&b, &gb).unwrap().is_empty());
-    let no = NoDispatchProof {
-        correlation: LeaseCorrelation::from_hold(&hold).unwrap(),
-        intent_digest: None,
-        evidence: EvidenceKind::NeverEnqueued,
-        evidence_digest: d(80),
-    };
-    let worker_sig = key(8)
-        .sign(&control_message(ControlRole::SupervisorNeverEnqueued, GRID, &no).unwrap())
-        .to_bytes();
-    assert!(g.never_enqueued(&no, &worker_sig).is_err());
-    let supervisor = key(30)
-        .sign(&control_message(ControlRole::SupervisorNeverEnqueued, GRID, &no).unwrap())
-        .to_bytes();
-    let receipt = g.never_enqueued(&no, &supervisor).unwrap();
-    assert_eq!(g.never_enqueued(&no, &supervisor).unwrap(), receipt);
-    assert_eq!(g.catalogue(&b, &gb).unwrap().len(), 1);
     let pb = propose(&mut g, &b, &gb);
-    held(g.admit(&b, &gb, &pb).unwrap());
+    let h2 = held(g.admit(&b, &gb, &pb).unwrap());
+    confirm_refresh(&mut g, &b, &gb, &h2, NOW);
     g.dispatch_once(&b, &gb, &mut tr).unwrap();
-    c.mono.set(500);
+    c.mono.set(pb.body.dispatch_deadline_ms - NOW);
     assert_eq!(g.watchdog().unwrap(), 1);
     assert_eq!(g.entry(&b, &gb).unwrap().unwrap().state, TaskState::Unknown);
+    assert_eq!(g.cancellation_requests().unwrap().len(), 2);
 }
 #[test]
 fn uncertain_transport_reopen_and_recovery_after_owner_revocation() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
-    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    let h = held(g.admit(&a, &ga, &pa).unwrap());
+    confirm_refresh(&mut g, &a, &ga, &h, NOW);
     let mut tr = SimTransport {
         fail: true,
         ..Default::default()
@@ -1735,73 +1899,61 @@ fn uncertain_transport_reopen_and_recovery_after_owner_revocation() {
     drop(g);
     let mut r2 = r.clone();
     r2.revision = 2;
-    c.set(41_000);
     r2.confirmed_through_ms = 41_000;
     r2.owners.clear();
-    r2.workers.remove(&worker_id(8));
+    r2.workers
+        .get_mut(&worker_id(8))
+        .unwrap()
+        .executions
+        .clear();
+    c.set(41_000);
     let mut g = reopen(&t.store(), r2.clone(), c.clone(), 41_000).unwrap();
-    let corr = LeaseCorrelation::from_hold(&hold).unwrap();
-    let mut recovery_context = context("domain-a", Purpose::Recovery);
-    recovery_context.validity = Validity {
-        issued_ms: 40_500,
-        expires_ms: 60_000,
-    };
-    let body = RecoveryBinding {
-        context: recovery_context,
-        key: corr.key.clone(),
-        lease: corr.lease,
-        worker: corr.worker,
-        epoch: corr.epoch,
-        report: corr.report,
-        connection: corr.connection,
-        admission_digest: corr.admission_digest,
-        resources_digest: corr.resources_digest,
-        fence: corr.fence,
-        proof_digest: hold.recovery_commitment,
-    };
-    let binding = SignedRecoveryBinding {
-        signature: sign(&body),
-        body,
-    };
-    let proof = Reconciliation {
-        correlation: corr,
-        recovery_binding_digest: digest(&binding.body).unwrap(),
-        recovery_commitment: hold.recovery_commitment,
-        evidence: EvidenceKind::RecoveredStopped,
-        evidence_digest: d(60),
-    };
-    let sig = key(30)
-        .sign(&control_message(ControlRole::SupervisorRecovery, GRID, &proof).unwrap())
-        .to_bytes();
-    assert!(g.reconcile(&binding, &proof, &[0; 32], &sig).is_err());
-    assert!(g
-        .reconcile(&binding, &proof, &tr.secret.unwrap(), &[0; 64])
-        .is_err());
-    let receipt = g
-        .reconcile(&binding, &proof, &tr.secret.unwrap(), &sig)
-        .unwrap();
-    assert_eq!(
-        g.reconcile(&binding, &proof, &tr.secret.unwrap(), &sig)
-            .unwrap(),
-        receipt
+    let secret = original_secret(&t, &h);
+    let b0 = support::recovery(
+        &h,
+        41_000,
+        Some(tr.intent.as_ref().unwrap().confirmation_digest),
+        Some(digest(tr.intent.as_ref().unwrap()).unwrap()),
     );
+    g.record_barrier(tr.barrier.as_ref().unwrap(), Some((&b0, &secret)))
+        .unwrap();
+    let (b, p) = recovery_proof(
+        &h,
+        tr.intent.as_ref().unwrap(),
+        tr.barrier.as_ref().unwrap(),
+        41_000,
+    );
+    let secret = original_secret(&t, &h);
+    assert!(g.settle(p.clone(), Some((&b, &[0; 32]))).is_err());
+    let mut invalid = p.signed().clone();
+    invalid.signature.0 .0[0] ^= 1;
+    assert!(g
+        .settle(ReleaseProof::Recovery(invalid), Some((&b, &secret)))
+        .is_err());
+    let receipt = g.settle(p.clone(), Some((&b, &secret))).unwrap();
+    assert!(g.settle(p.clone(), Some((&b, &secret))).is_err());
     assert!(g.cancellation_requests().unwrap().is_empty());
     drop(g);
-    let mut r3 = r2;
-    r3.revision = 3;
+    r2.revision = 3;
+    r2.confirmed_through_ms = 51_000;
     c.set(51_000);
-    r3.confirmed_through_ms = 51_000;
-    let mut g = reopen(&t.store(), r3, c.clone(), 51_000).unwrap();
+    let mut g = reopen(&t.store(), r2, c, 51_000).unwrap();
+    let corr = LeaseCorrelation::from_hold(&h).unwrap();
+    let mut gate = ReadGate::new(
+        &t.store(),
+        3,
+        ReadScope::WorkerSettlement(corr.clone()),
+        51_000,
+    );
     assert_eq!(
-        g.reconcile(&binding, &proof, &tr.secret.unwrap(), &sig)
-            .unwrap(),
-        receipt
+        g.read_worker_settlement(&corr, &mut gate).unwrap(),
+        Some(SettlementReadback { proof: p, receipt })
     );
 }
 #[test]
 fn store_exclusive_reopen_rollback_and_pending_fail_closed() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let g = create(&t.store(), &r, &c);
     let mut next = r.clone();
@@ -1830,14 +1982,15 @@ fn store_exclusive_reopen_rollback_and_pending_fail_closed() {
 #[test]
 fn failed_intent_persistence_never_invokes_transport() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
-    held(g.admit(&a, &ga, &pa).unwrap());
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    confirm_refresh(&mut g, &a, &ga, &hold, NOW);
     let before = std::fs::read(t.store().join("state.v1")).unwrap();
     std::fs::write(
         t.store().join("pending.v1"),
@@ -1882,14 +2035,15 @@ fn crash_helper() {
     };
     let path = PathBuf::from(path);
     assert!(path.starts_with(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-state")));
-    let r = registry();
+    let r = registry_at(&path);
     let c = ManualClock::new();
     let mut g = create(&path.join("journal"), &r, &c);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
-    held(g.admit(&a, &ga, &pa).unwrap());
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    confirm_refresh(&mut g, &a, &ga, &hold, NOW);
     let mut tr = ExitTransport {
         marker: path.join("attempt"),
     };
@@ -1909,7 +2063,7 @@ fn abrupt_process_exit_after_intent_never_replays() {
         std::fs::read(t.0.join("attempt")).unwrap(),
         b"one enqueue attempt"
     );
-    let mut r = registry();
+    let mut r = registry(&t);
     r.revision = 2;
     let c = ManualClock::new();
     c.set(NOW + 10_000);
@@ -1918,18 +2072,24 @@ fn abrupt_process_exit_after_intent_never_replays() {
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     assert_eq!(g.entry(&a, &ga).unwrap().unwrap().state, TaskState::Unknown);
+    let disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(t.store().join("state.v1")).unwrap()[32..]).unwrap();
+    let pa: SignedAdmission =
+        decode(&serde_json::from_value::<Vec<u8>>(disk["rows"][0]["admission"].clone()).unwrap())
+            .unwrap();
     assert_eq!(
-        g.consume_existing(&a, &signed_grant(&a, 2)).unwrap(),
+        replay_existing(&mut g, &a, &signed_grant(&a, 2), &pa).unwrap(),
         AdmissionOutcome::Existing
     );
     let mut tr = SimTransport::default();
     assert!(g.dispatch_once(&a, &ga, &mut tr).is_err());
     assert_eq!(tr.calls, 0);
-    assert!(g.challenge(worker_id(8)).is_err());
+    assert!(g.dispatch_once(&a, &ga, &mut tr).is_err());
     register(&mut g, &r.workers[&worker_id(9)], 9, 41, false, true);
     let b = task("domain-b", 2);
     let gb = signed_grant(&b, 3);
-    assert!(g.catalogue(&b, &gb).unwrap().is_empty());
+    assert_eq!(g.catalogue(&b, &gb).unwrap().len(), 1);
+    assert_eq!(g.cancellation_requests().unwrap().len(), 1);
 }
 #[test]
 fn rsa_signature_real_and_algorithm_confusion_rejected() {
@@ -1958,7 +2118,7 @@ fn rsa_signature_real_and_algorithm_confusion_rejected() {
         .is_err());
     let temp = Temp::new();
     let clock = ManualClock::new();
-    let mut r = registry();
+    let mut r = registry(&temp);
     r.keys.insert((ISSUER, KEY), public);
     for p in r.policies.values_mut() {
         for scope in &mut p.keys.0 {
@@ -1983,7 +2143,7 @@ fn rsa_signature_real_and_algorithm_confusion_rejected() {
 #[test]
 fn key_role_and_generation_history_survive_reopen() {
     let t = Temp::new();
-    let r = registry();
+    let r = registry(&t);
     let c = ManualClock::new();
     let g = create(&t.store(), &r, &c);
     drop(g);
@@ -1993,9 +2153,6 @@ fn key_role_and_generation_history_survive_reopen() {
     newer.confirmed_through_ms = NOW + 10_000;
     for p in newer.policies.values_mut() {
         p.generation = 2
-    }
-    for p in newer.profiles.values_mut() {
-        p.offer.policy_generation = 2
     }
     let g = reopen(&t.store(), newer.clone(), c.clone(), NOW + 10_000).unwrap();
     drop(g);
@@ -2008,9 +2165,19 @@ fn key_role_and_generation_history_survive_reopen() {
     swapped.revision = 3;
     swapped.confirmed_through_ms = NOW + 20_000;
     swapped.workers.remove(&worker_id(8));
+    for scope in &mut swapped.workers.get_mut(&worker_id(9)).unwrap().scopes.0 {
+        if scope.role == ControlRole::StopAck {
+            scope.issuer = AuthorityId([8; 16]);
+            scope.key = KeyId([8; 16]);
+        }
+    }
     swapped
-        .supervisors
-        .insert(worker_id(8), key(8).verifying_key());
+        .workers
+        .get_mut(&worker_id(9))
+        .unwrap()
+        .scopes
+        .0
+        .sort_by_key(|s| encode(s).unwrap());
     assert!(
         reopen(&t.store(), swapped, c.clone(), NOW + 20_000).is_err(),
         "retired worker material cannot become supervisor"
@@ -2032,10 +2199,7 @@ fn key_role_and_generation_history_survive_reopen() {
             scope.key = new_key
         }
     }
-    for p in rotated.profiles.values_mut() {
-        p.offer.policy_generation = 3
-    }
-    g.replace_registry(rotated.clone()).unwrap();
+    replace(&mut g, rotated.clone()).unwrap();
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     assert!(g.catalogue(&a, &ga).is_err());
@@ -2045,14 +2209,14 @@ fn key_role_and_generation_history_survive_reopen() {
         .keys
         .insert((ISSUER, KEY), PublicKey::Ed25519(key(1).verifying_key()));
     assert!(
-        g.replace_registry(readd).is_err(),
+        replace(&mut g, readd).is_err(),
         "retired authority key cannot be reactivated"
     );
 }
 #[test]
 fn registry_watermark_expiry_and_outage_are_independent_of_report() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     r.revocation.max_staleness_ms = 100;
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
@@ -2064,7 +2228,8 @@ fn registry_watermark_expiry_and_outage_are_independent_of_report() {
     assert!(g.catalogue(&a, &ga).is_err());
     r.revision = 2;
     r.confirmed_through_ms = NOW + 100;
-    g.replace_registry(r.clone()).unwrap();
+    replace(&mut g, r.clone()).unwrap();
+    register(&mut g, &r.workers[&worker_id(8)], 8, 41, false, true);
     assert_eq!(g.catalogue(&a, &ga).unwrap().len(), 1);
     g.invalidate_registry().unwrap();
     assert!(
@@ -2074,13 +2239,14 @@ fn registry_watermark_expiry_and_outage_are_independent_of_report() {
     r.revision = 3;
     c.set(NOW + 101);
     r.confirmed_through_ms = NOW + 101;
-    g.replace_registry(r).unwrap();
+    replace(&mut g, r.clone()).unwrap();
+    register(&mut g, &r.workers[&worker_id(8)], 8, 42, false, true);
     assert_eq!(g.catalogue(&a, &ga).unwrap().len(), 1);
 }
 #[test]
 fn review_p1_1_expired_watermark_cannot_resurrect_after_restart() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     c.set(NOW + 10_000);
@@ -2094,7 +2260,8 @@ fn review_p1_1_expired_watermark_cannot_resurrect_after_restart() {
         let a = task("domain-a", 1);
         let ga = signed_grant(&a, 1);
         let pa = propose(&mut reopened, &a, &ga);
-        held(reopened.admit(&a, &ga, &pa).unwrap());
+        let hold = held(reopened.admit(&a, &ga, &pa).unwrap());
+        confirm_refresh(&mut reopened, &a, &ga, &hold, c.wall.get());
         reopened.dispatch_once(&a, &ga, &mut tr).unwrap();
     }
     assert_eq!(tr.calls, 0, "expired registry resurrected on rollback");
@@ -2108,14 +2275,15 @@ fn review_p1_1_expired_watermark_cannot_resurrect_after_restart() {
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
-    held(g.admit(&a, &ga, &pa).unwrap());
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    confirm_refresh(&mut g, &a, &ga, &hold, c.wall.get());
     g.dispatch_once(&a, &ga, &mut tr).unwrap();
     assert_eq!(tr.calls, 1, "fresh evidence can restore service");
 }
 #[test]
 fn review_p1_1_observed_high_water_and_hold_survive_restart() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
@@ -2134,9 +2302,9 @@ fn review_p1_1_observed_high_water_and_hold_survive_restart() {
     // last observed time and must advance the authority watermark.
     c.set(NOW + 200);
     r.revision = 2;
-    assert!(g.replace_registry(r.clone()).is_err());
+    assert!(replace(&mut g, r.clone()).is_err());
     r.confirmed_through_ms = NOW + 200;
-    g.replace_registry(r.clone()).unwrap();
+    replace(&mut g, r.clone()).unwrap();
     assert_eq!(g.entry(&a, &ga).unwrap().unwrap().state, TaskState::Unknown);
     c.set(NOW + 12_000);
     assert!(g.challenge(worker_id(9)).is_err());
@@ -2152,18 +2320,19 @@ fn review_p1_1_observed_high_water_and_hold_survive_restart() {
     let mut g = reopen(&t.store(), r.clone(), c.clone(), NOW + 12_000).unwrap();
     assert_eq!(g.entry(&a, &ga).unwrap().unwrap().state, TaskState::Unknown);
     assert_eq!(
-        g.consume_existing(&a, &signed_grant(&a, 1)).unwrap(),
+        replay_existing(&mut g, &a, &signed_grant(&a, 1), &pa).unwrap(),
         AdmissionOutcome::CredentialReplay
     );
     assert_eq!(
-        g.consume_existing(&a, &signed_grant(&a, 2)).unwrap(),
+        replay_existing(&mut g, &a, &signed_grant(&a, 2), &pa).unwrap(),
         AdmissionOutcome::Existing
     );
-    assert!(g.challenge(worker_id(8)).is_err());
+    assert_eq!(g.cancellation_requests().unwrap().len(), 1);
     register(&mut g, &r.workers[&worker_id(9)], 9, 41, false, true);
     let b = task("domain-b", 2);
     let gb = signed_grant(&b, 3);
-    assert!(g.catalogue(&b, &gb).unwrap().is_empty());
+    assert_eq!(g.catalogue(&b, &gb).unwrap().len(), 1);
+    assert_eq!(g.cancellation_requests().unwrap().len(), 1);
     let mut tr = SimTransport::default();
     assert!(g.dispatch_once(&a, &ga, &mut tr).is_err());
     assert_eq!(tr.calls, 0);
@@ -2171,7 +2340,7 @@ fn review_p1_1_observed_high_water_and_hold_survive_restart() {
 #[test]
 fn review_p1_1_failed_closure_persistence_poison_and_reopen_fail_closed() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
@@ -2191,7 +2360,7 @@ fn review_p1_1_failed_closure_persistence_poison_and_reopen_fail_closed() {
     r.revision = 2;
     r.confirmed_through_ms = NOW + 10_000;
     assert!(matches!(
-        g.replace_registry(r.clone()),
+        replace(&mut g, r.clone()),
         Err(GridError::Poisoned)
     ));
     let mut tr = SimTransport::default();
@@ -2211,7 +2380,7 @@ fn review_p1_1_failed_closure_persistence_poison_and_reopen_fail_closed() {
 fn review_residual_p1_closure_fails_before_pending_then_rollback() {
     use std::os::unix::fs::PermissionsExt;
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
     let mut g = create(&t.store(), &r, &c);
     let before = std::fs::read(t.store().join("state.v1")).unwrap();
@@ -2235,7 +2404,8 @@ fn review_residual_p1_closure_fails_before_pending_then_rollback() {
         let a = task("domain-a", 1);
         let ga = signed_grant(&a, 1);
         let pa = propose(&mut reopened, &a, &ga);
-        held(reopened.admit(&a, &ga, &pa).unwrap());
+        let hold = held(reopened.admit(&a, &ga, &pa).unwrap());
+        confirm_refresh(&mut reopened, &a, &ga, &hold, c.wall.get());
         reopened.dispatch_once(&a, &ga, &mut tr).unwrap();
     }
     assert_eq!(
@@ -2267,7 +2437,7 @@ fn review_residual_p1_closure_fails_before_pending_then_rollback() {
 #[test]
 fn review_residual_p1_time_attestation_freshness_nonce_and_pin() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
     drop(create(&t.store(), &r, &c));
     r.revision = 2;
@@ -2341,7 +2511,8 @@ fn review_residual_p1_time_attestation_freshness_nonce_and_pin() {
     let a = task("domain-a", 1);
     let ga = signed_grant(&a, 1);
     let pa = propose(&mut g, &a, &ga);
-    held(g.admit(&a, &ga, &pa).unwrap());
+    let h = held(g.admit(&a, &ga, &pa).unwrap());
+    confirm_refresh(&mut g, &a, &ga, &h, 20_000);
     let mut tr = SimTransport::default();
     g.dispatch_once(&a, &ga, &mut tr).unwrap();
     assert_eq!(tr.calls, 1);
@@ -2351,7 +2522,8 @@ fn review_p1_2_rsa_unchecked_public_key_rejected() {
     use rsa::{BigUint, RsaPublicKey};
     let n = (BigUint::from(1u8) << 2047usize) + BigUint::from(1u8);
     assert!(RsaPublicKey::new_with_max_size(n.clone(), BigUint::from(1u8), 8192).is_err());
-    let mut r = registry();
+    let temp = Temp::new();
+    let mut r = registry(&temp);
     for p in r.policies.values_mut() {
         for scope in &mut p.keys.0 {
             scope.algorithm = SignatureAlgorithm::Rs256
@@ -2385,53 +2557,135 @@ fn review_p1_2_rsa_unchecked_public_key_rejected() {
 #[test]
 fn review_p2_supervisor_scope_retired_per_worker() {
     let t = Temp::new();
-    let mut r = registry();
+    let mut r = registry(&t);
     let c = ManualClock::new();
-    r.supervisors.insert(worker_id(9), key(30).verifying_key());
     let mut g = create(&t.store(), &r, &c);
     r.revision = 2;
-    r.supervisors.insert(worker_id(8), key(32).verifying_key());
-    g.replace_registry(r.clone()).unwrap();
+    r.control_keys.insert(
+        (AuthorityId([32; 16]), KeyId([32; 16])),
+        PublicKey::Ed25519(key(32).verifying_key()),
+    );
+    for s in &mut r.workers.get_mut(&worker_id(8)).unwrap().scopes.0 {
+        if matches!(s.role, ControlRole::StopAck | ControlRole::Reconcile) {
+            s.issuer = AuthorityId([32; 16]);
+            s.key = KeyId([32; 16]);
+        }
+    }
+    r.workers
+        .get_mut(&worker_id(8))
+        .unwrap()
+        .scopes
+        .0
+        .sort_by_key(|s| encode(s).unwrap());
+    replace(&mut g, r.clone()).unwrap();
     drop(g);
     r.revision = 3;
-    c.set(NOW + 10_000);
-    r.confirmed_through_ms = NOW + 10_000;
+    r.confirmed_through_ms = NOW + 10000;
+    c.set(NOW + 10000);
     let mut resurrected = r.clone();
+    for s in &mut resurrected.workers.get_mut(&worker_id(8)).unwrap().scopes.0 {
+        if matches!(s.role, ControlRole::StopAck | ControlRole::Reconcile) {
+            s.issuer = AuthorityId([30; 16]);
+            s.key = KeyId([30; 16]);
+        }
+    }
     resurrected
-        .supervisors
-        .insert(worker_id(8), key(30).verifying_key());
-    assert!(
-        reopen(&t.store(), resurrected, c.clone(), NOW + 10_000).is_err(),
-        "retired supervisor scope resurrected"
-    );
-    // Same timestamp/revision, but legitimate scope succeeds: not a time gate.
-    let mut g = reopen(&t.store(), r.clone(), c.clone(), NOW + 10_000).unwrap();
-    for (worker, domain, supervisor, nonce) in [(9, "domain-b", 30, 1), (8, "domain-a", 32, 2)] {
+        .workers
+        .get_mut(&worker_id(8))
+        .unwrap()
+        .scopes
+        .0
+        .sort_by_key(|s| encode(s).unwrap());
+    assert!(reopen(&t.store(), resurrected, c.clone(), NOW + 10000).is_err());
+    let mut g = reopen(&t.store(), r.clone(), c, NOW + 10000).unwrap();
+    for (worker, domain) in [(8, "domain-a"), (9, "domain-b")] {
         register(
             &mut g,
             &r.workers[&worker_id(worker)],
             worker,
-            40 + nonce,
+            40 + worker,
             false,
             true,
         );
-        let a = task(domain, nonce);
-        let ga = signed_grant(&a, nonce);
+        let a = task(domain, worker);
+        let ga = signed_grant(&a, worker);
         let pa = propose(&mut g, &a, &ga);
         let h = held(g.admit(&a, &ga, &pa).unwrap());
-        let proof = NoDispatchProof {
-            correlation: LeaseCorrelation::from_hold(&h).unwrap(),
-            intent_digest: None,
-            evidence: EvidenceKind::NeverEnqueued,
-            evidence_digest: d(80),
-        };
-        let msg = control_message(ControlRole::SupervisorNeverEnqueued, GRID, &proof).unwrap();
-        if worker == 8 {
-            assert!(g
-                .never_enqueued(&proof, &key(30).sign(&msg).to_bytes())
-                .is_err());
-        }
-        g.never_enqueued(&proof, &key(supervisor).sign(&msg).to_bytes())
+        confirm_refresh(&mut g, &a, &ga, &h, NOW + 10000);
+        let mut tr = SimTransport::default();
+        g.dispatch_once(&a, &ga, &mut tr).unwrap();
+        g.record_barrier(tr.barrier.as_ref().unwrap(), None)
             .unwrap();
+        let ack = ack_for(
+            &h,
+            tr.intent.as_ref().unwrap(),
+            tr.barrier.as_ref().unwrap(),
+            NOW + 10000,
+        );
+        let old = signed_ack(ack, NOW + 10000);
+        if worker == 8 {
+            assert!(g.settle(old.clone(), None).is_err());
+            let mut signed = old.signed().clone();
+            signed.message.context.issuer = AuthorityId([32; 16]);
+            signed.message.context.key = KeyId([32; 16]);
+            let valid = support::signed(signed.message, 32);
+            g.settle(ReleaseProof::Ack(valid), None).unwrap();
+        } else {
+            g.settle(old, None).unwrap();
+        }
+    }
+}
+
+#[test]
+fn independent_stopped_charge_with_barrier_must_not_produce_live_held_observation() {
+    let t = Temp::new();
+    let r = registry(&t);
+    let c = ManualClock::new();
+    let mut g = create(&t.store(), &r, &c);
+    register(&mut g, &r.workers[&worker_id(8)], 8, 40, false, true);
+    let a = task("domain-a", 1);
+    let ga = signed_grant(&a, 1);
+    let pa = propose(&mut g, &a, &ga);
+    let hold = held(g.admit(&a, &ga, &pa).unwrap());
+    let corr = LeaseCorrelation::from_hold(&hold).unwrap();
+    confirm_refresh(&mut g, &a, &ga, &hold, NOW);
+    let mut tr = SimTransport::default();
+    g.dispatch_once(&a, &ga, &mut tr).unwrap();
+    let mut live = ReadGate::new(&t.store(), 1, ReadScope::WorkerHeld(corr.clone()), NOW);
+    let v = g.observe_held(&corr, &mut live).unwrap();
+    let barrier = support::barrier_for(&a, &v.intent, &v.start, NOW);
+    g.record_barrier(&barrier, None).unwrap();
+    let mut live = ReadGate::new(&t.store(), 1, ReadScope::WorkerHeld(corr.clone()), NOW);
+    assert!(
+        g.observe_held(&corr, &mut live).is_err(),
+        "pre-barrier report cannot establish current physical phase"
+    );
+    let f = fixture_for_worker(hold.placement.worker.0[0], &a.key.domain.0 .0);
+    for (i, state) in [
+        ChargeState::Confirmed,
+        ChargeState::Intent,
+        ChargeState::Running,
+        ChargeState::StoppedAwaitReceipt,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut s = f.snapshot.clone();
+        s.seq = u64::from(hold.placement.report.0[0]) + 2 + i as u64;
+        s.custody_rev = hold.placement.expected_custody_rev + 3 + i as u64;
+        support::add_charge(&mut s, &hold, state);
+        support::register(&mut g, &f, s, NOW);
+        let before = std::fs::read(t.store().join("state.v1")).unwrap();
+        let mut live = ReadGate::new(&t.store(), 1, ReadScope::WorkerHeld(corr.clone()), NOW);
+        let result = g.observe_held(&corr, &mut live);
+        if matches!(state, ChargeState::Intent | ChargeState::Running) {
+            assert_eq!(result.unwrap().barrier, Some(barrier.clone()));
+        } else {
+            assert!(
+                result.is_err(),
+                "contradictory physical phase produced live observation"
+            );
+        }
+        assert_eq!(std::fs::read(t.store().join("state.v1")).unwrap(), before);
     }
 }
