@@ -86,11 +86,13 @@ fn setup() -> (
     let mut g = Grid::create(&temp.store(), r, ProbeClock(mono)).unwrap();
     register(&mut g, &f, f.snapshot.clone(), NOW);
     let gr = grant(&f.task, 1);
+    let offer = g.catalogue(&f.task, &gr).unwrap().remove(0);
     let body = g
         .propose(
             &f.task,
             &gr,
             context("domain-a", Purpose::Admission, Audience::Grid),
+            &offer,
         )
         .unwrap();
     let a = SignedAdmission {

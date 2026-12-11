@@ -1,13 +1,15 @@
 # LOXI-75 C2 — Grid contract
 
 The filename is historical; this document describes only the current candidate.
-Base Grid: `7c7d202ffcb052c5198f38353d494fa053c9847f`, tree
-`5efd04f137f37e548da793f7011495e863cd395f`.
+Base Grid: `aaceb6eba23cf1c5399bb05bb412f285ad68017f`, tree
+`e8ef420104ebf6e49a00692450f193d3463fde45`.
 Core pin: `438486424682d558ef21d7c5b81b175b64a5f6d4`, tree
 `15400f9367ad2cc5ec02dd6683c8fbb0e3850e7f`.
 Normative design: LOXI-43/G0 and LOXI-75 duration/provider policy,
 residuals > corrections > original duration draft; earlier R3/R4 and
-revocation clarification apply only where compatible.
+revocation clarification apply only where compatible. Exact offer seam and
+offer time clarification (SHA-256 132700ec8e6371921a67af675d65875eb7c9f1bf418a96fc483810f14cc304e4)
+govern catalogue and proposal.
 No alternate wire types or compatibility/migration path is introduced.
 
 ## Trust boundaries
@@ -47,12 +49,25 @@ advance the applicable history and cannot renew the original admission deadline.
    agreed Some cap. TimeLimit is not universally required.
    No ranking, semantic routing, fallback,
    silent profile replacement or automatic retry. Unknown capacity fails closed.
-   Proposal binds original G and N, exact revisions and deadlines.
+   Catalogue is read-only; each returned Offer is an unsigned exact plan
+   snapshot, not evidence of prior issuance, reservation or permission.
+   The consumer explicitly selects one Offer and calls
+   `propose(task, grant, context, &selected_offer)`. Grid requires a
+   unique current plan matching every non-temporal field and rejects
+   stale/mismatched selection even when another plan is eligible. It checks
+   issued <= now < expiry, original expiry no later than current eligibility
+   horizon, and preserves the exact selected canonical bytes/digest in the
+   pending proposal. Bounded timestamp variants do not prove provenance.
+   Proposal binds original G and N, exact revisions and deadlines, and
+   durably allocates fence/lease/invocation without consuming the grant or
+   reserving capacity. Lost proposal responses do not reuse identities.
 3. Admit revalidates the proposal against current G and N. The union is by
    exact charge identity and content, not by adding duplicated G and N;
    differing duplicate content is a conflict. Quotas are checked over the
    full union. The Pending lane excludes another admission on the same Node
    until its original confirmation is resolved. A denial is not a reservation.
+   Authenticated entry is a nonmutating exact read; admission retains the
+   original durable replay/conflict semantics, not a read-based nonce consume.
 4. Grid generates a random recovery preimage and commitment, constructs Hold
    and exact signed ConfirmRequest (role5). Mandatory RecoveryCustody
    persist_and_verify must durably store and verify that preimage bound to the
@@ -143,7 +158,20 @@ Reopen requires Grid::open_with_time, a pinned independent time authority
 and a fresh challenge-bound attestation, a newer valid registry, and the
 existing durable restart floor/watermark. The local-clock-only open returns
 TimeEvidenceRequired. Monotonic and wall-clock gates are exclusive, and stale
-watermark or clock regression closes trust. Revocation watermark evidence is
+watermark or clock regression closes trust. For a cap x of the exact
+authenticated observation and local session, E is its authenticated UTC
+expiry and M its original local monotonic deadline. The checked local cap
+is M - (E - x), after restricting x to E. Neither catalogue nor proposal,
+refresh of owner credentials, admit or restart can extend this anchor.
+The previous call-local bound is retained only as an additional conservative
+minimum, never as a replacement anchor. Dd is bounded by original selected
+expiry, current eligibility and the owner/grant/context/start and revocation
+caps; Pending and Live retain the original or stricter monotonic bound.
+Proposal rechecks the plan and clock after callbacks and durable allocation;
+expiry after allocation exposes no proposal. Admit checks the same original
+bound before custody and commit and after flush; if Pending already committed,
+uncertainty is retained without an authorized return or confirmation.
+Revocation watermark evidence is
 not independent current UTC evidence. No production time authority or
 cross-process rollback anchor is provided by this library.
 
@@ -157,3 +185,10 @@ directories. They do not certify hardware custody, external service
 availability, production signatures, actual execution, a deployed network,
 or complete integration. Consumer updates, independent review and QA are
 separate gates.
+
+Exact-offer tests cover normal 1 ms clock progress, a frozen UTC with
+E=t+500 and offer expiry t+100, exclusive monotonic edges, bounded timestamp
+variants, changed provider/report/registry/G, explicit non-first selection,
+no fallback, checked arithmetic and restart. Callback and post-flush edges
+use injected clock samples, not measured real fsync duration. The prior
+contract and recovery regressions remain applicable under the single seam.
