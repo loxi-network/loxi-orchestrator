@@ -1694,33 +1694,107 @@ impl<C: Clock> Grid<C> {
         });
         Ok(selections)
     }
+    /// Translate a UTC cap using the original authenticated observation and
+    /// its local monotonic anchor. Never renew the budget at a later call.
+    fn offer_horizon(&self, offer: &Offer, cap: u64) -> Result<ReadHorizon> {
+        let p = &offer.placement;
+        let s = self.sessions.get(&p.worker).ok_or(Error::Stale)?;
+        let ob = s.observation_body()?;
+        if p.grid != self.registry.grid
+            || p.authority_epoch != self.registry.authority_epoch
+            || p.registry_rev != self.registry.revision
+            || p.host != ob.host
+            || p.worker != ob.worker
+            || p.grid != ob.grid
+            || p.authority_epoch != ob.authority_epoch
+            || p.registry_rev != ob.registry_rev
+            || p.epoch != s.handle.epoch
+            || p.report != s.handle.report
+            || p.connection != s.handle.connection
+            || p.seq != ob.seq
+            || p.observation_digest != digest(ob)?
+            || p.node_report_digest != ob.node_report_digest
+            || p.announcement_digest != ob.announcement_digest
+            || p.inventory_digest != ob.inventory_digest
+            || p.snapshot_digest != ob.snapshot_digest
+        {
+            return Err(Error::Stale);
+        }
+        let end = ob.authenticated_until_ms;
+        let utc = cap.min(offer.validity.expires_ms).min(end);
+        let mono = Self::observation_mono_cap(end, s.monotonic_deadline, utc)?;
+        if utc <= self.last_now || mono <= self.last_mono {
+            return Err(Error::Stale);
+        }
+        Ok(ReadHorizon { utc, mono })
+    }
+    fn observation_mono_cap(end: u64, mono_end: u64, utc: u64) -> Result<u64> {
+        let delta = end.checked_sub(utc).ok_or(Error::Stale)?;
+        mono_end.checked_sub(delta).ok_or(Error::Stale)
+    }
+    /// Exact comparison of all non-temporal fields, with no fallback.
+    /// The unsigned selected bytes establish no proof of previous issuance.
+    fn select_offer(
+        &self,
+        task: &TaskRequest,
+        selected: &Offer,
+        now: u64,
+    ) -> Result<(PlacementSelection, ResourceClaim)> {
+        selected.validate()?;
+        selected.validity.live(now, 0)?;
+        let mut found = None;
+        for (mut selection, claim) in self.selections(task, now)? {
+            if selected.validity.expires_ms > selection.offer.validity.expires_ms {
+                continue;
+            }
+            selection.offer.validity = selected.validity.clone();
+            if selection.offer != *selected {
+                continue;
+            }
+            if found.is_some() {
+                return Err(Error::Conflict);
+            }
+            self.offer_horizon(selected, selected.validity.expires_ms)?;
+            found = Some((selection, claim));
+        }
+        found.ok_or(Error::Busy)
+    }
     /// Offers are exact read-only snapshots. Availability is checked again
-    /// at admit, not promised by the catalogue.
+    /// at proposal and admit, not promised by the catalogue.
     pub fn catalogue(
         &mut self,
         task: &TaskRequest,
         grant: &SignedOwnerGrant,
     ) -> Result<Vec<Offer>> {
         let now = self.trusted_now()?;
-        self.registry.owner(task, grant, now)?;
+        let owner_end = self.registry.owner(task, grant, now)?;
         let mono_start = self.last_mono;
+        self.read_checkpoint()?;
         let candidates = self.selections(task, now)?;
         let current = self.trusted_now()?;
-        let owner_end = self.registry.owner(task, grant, current)?;
+        let owner_end = owner_end.min(self.registry.owner(task, grant, current)?);
+        let revocation_end = self.registry.live(current)?;
+        self.read_checkpoint()?;
+        let current = self.trusted_now()?;
         let mut offers = Vec::new();
         for (selection, _) in candidates {
-            let offer = selection.offer;
+            let mut offer = selection.offer;
             let end = offer
                 .validity
                 .expires_ms
                 .min(owner_end)
-                .min(grant.body.context.validity.expires_ms);
-            let mono = plus(mono_start, end.checked_sub(now).ok_or(Error::Stale)?)?;
-            let session = self
-                .sessions
-                .get(&offer.placement.worker)
-                .ok_or(Error::Stale)?;
-            if current < end && self.last_mono < mono.min(session.monotonic_deadline) {
+                .min(grant.body.context.validity.expires_ms)
+                .min(revocation_end);
+            offer.validity.expires_ms = end;
+            // The existing call-local cap can only shorten the immutable
+            // observation horizon (e.g. UTC advanced faster than mono).
+            let local_mono = end
+                .checked_sub(now)
+                .and_then(|remaining| mono_start.checked_add(remaining));
+            if offer.validity.live(current, 0).is_ok()
+                && self.offer_horizon(&offer, end).is_ok()
+                && local_mono.is_some_and(|mono| self.last_mono < mono)
+            {
                 offers.push(offer);
             }
         }
@@ -1731,6 +1805,7 @@ impl<C: Clock> Grid<C> {
         task: &TaskRequest,
         grant: &SignedOwnerGrant,
         context: CredentialContext,
+        selected_offer: &Offer,
     ) -> Result<Admission> {
         let now = self.trusted_now()?;
         let mono_start = self.last_mono;
@@ -1751,16 +1826,14 @@ impl<C: Clock> Grid<C> {
         {
             return Err(Error::Conflict);
         }
-        self.proposals
-            .retain(|_, p| p.body.dispatch_deadline_ms > now);
+        self.proposals.retain(|_, p| {
+            p.body.dispatch_deadline_ms > now && p.monotonic_deadline > self.last_mono
+        });
         if self.proposals.len() >= MAX_ROWS {
             return Err(Error::Limit);
         }
-        let (selection, claim) = self
-            .selections(task, now)?
-            .into_iter()
-            .next()
-            .ok_or(Error::Busy)?;
+        self.read_checkpoint()?;
+        let (selection, claim) = self.select_offer(task, selected_offer, now)?;
         let deadline = selection
             .offer
             .validity
@@ -1768,9 +1841,14 @@ impl<C: Clock> Grid<C> {
             .min(owner_end)
             .min(grant.body.context.validity.expires_ms)
             .min(context.validity.expires_ms);
-        if deadline <= now {
-            return Err(Error::Stale);
-        }
+        let horizon = self.offer_horizon(&selection.offer, deadline)?;
+        let deadline = horizon.utc;
+        // Preserve the existing stricter call-local cap, never replace or
+        // extend the observation's original monotonic horizon with it.
+        let mono = horizon.mono.min(plus(
+            mono_start,
+            deadline.checked_sub(now).ok_or(Error::Stale)?,
+        )?);
         let lease = LeaseId(random()?);
         let invocation = InvocationId(random()?);
         // Allocate fence once durably, without reserving capacity. Losing a
@@ -1789,7 +1867,7 @@ impl<C: Clock> Grid<C> {
             capabilities: selection.profile.capabilities.clone(),
             placement: selection.offer.placement.clone(),
             resources: claim,
-            offer_digest: digest(&selection.offer)?,
+            offer_digest: digest(selected_offer)?,
             policy_digest: digest(&selection.policy)?,
             lease,
             invocation,
@@ -1812,13 +1890,29 @@ impl<C: Clock> Grid<C> {
             return Err(Error::Limit);
         }
         next.fence = fence;
-        let mono = plus(mono_start, deadline.checked_sub(now).ok_or(Error::Stale)?)?.min(
-            self.sessions
-                .get(&selection.offer.placement.worker)
-                .ok_or(Error::Stale)?
-                .monotonic_deadline,
-        );
+        // All privileged eligibility callbacks have returned; check the
+        // exact same temporal anchor before allocating the proposal.
+        self.read_checkpoint()?;
+        self.live_edge(deadline, mono)?;
         self.commit_live_bounded(next, deadline, mono)?;
+        let current = self.live_edge(deadline, mono)?;
+        let owner_end = self.registry.owner(task, grant, current)?;
+        let (current_selection, current_claim) =
+            self.select_offer(task, selected_offer, current)?;
+        if current_claim != a.resources {
+            return Err(Error::Conflict);
+        }
+        let current_horizon = self.offer_horizon(
+            selected_offer,
+            deadline.min(owner_end).min(self.registry.live(current)?),
+        )?;
+        if current_horizon.utc < deadline || current_horizon.mono < mono {
+            return Err(Error::Stale);
+        }
+        let inputs = current_selection.inputs(task, grant, owner_end, &self.registry)?;
+        a.bind(&inputs, current)?;
+        current_selection.evidence().bind(&inputs)?;
+        self.read_checkpoint()?;
         self.live_edge(deadline, mono)?;
         self.proposals.insert(
             lease,
@@ -1902,6 +1996,7 @@ impl<C: Clock> Grid<C> {
         if pending.body != *a {
             return Err(Error::Conflict);
         }
+        let now = self.live_edge(a.dispatch_deadline_ms, pending.monotonic_deadline)?;
         self.verify_selection(task, grant, admission, &pending.selection, now)?;
         let eligible = |grid: &Self, now: u64| -> Result<()> {
             let (s, w) = grid.session_for_domain(a.placement.worker, &task.key.domain, now)?;
@@ -1909,6 +2004,10 @@ impl<C: Clock> Grid<C> {
                 || s.observation != pending.selection.observation
                 || w.provider_policy != pending.selection.provider_policy
             {
+                return Err(Error::Stale);
+            }
+            let horizon = grid.offer_horizon(&pending.selection.offer, a.dispatch_deadline_ms)?;
+            if horizon.utc < a.dispatch_deadline_ms || horizon.mono < pending.monotonic_deadline {
                 return Err(Error::Stale);
             }
             let (g, u) = grid.current_union(s, w, true)?;
@@ -1980,7 +2079,10 @@ impl<C: Clock> Grid<C> {
                 proof_recovery: None,
                 worker_key: None,
             });
-            self.commit_live(next, a.dispatch_deadline_ms)?;
+            self.read_checkpoint()?;
+            self.commit_live_bounded(next, a.dispatch_deadline_ms, pending.monotonic_deadline)?;
+            self.read_checkpoint()?;
+            self.live_edge(a.dispatch_deadline_ms, pending.monotonic_deadline)?;
             self.proposals.remove(&a.lease);
             return Ok(AdmissionOutcome::Denied);
         }
@@ -2024,6 +2126,8 @@ impl<C: Clock> Grid<C> {
                 .ok_or(Error::Stale)?
                 .monotonic_deadline,
         );
+        self.read_checkpoint()?;
+        self.live_edge(a.dispatch_deadline_ms, mono_deadline)?;
         let custody = self
             .registry
             .recovery_custody
@@ -2034,6 +2138,7 @@ impl<C: Clock> Grid<C> {
         self.verify_selection(task, grant, admission, &pending.selection, checked)?;
         eligible(self, checked)?;
         self.registry.verify_control(&signed, checked)?;
+        let owner_expires_ms = self.registry.owner(task, grant, checked)?;
         next.remember_control(&signed)?;
         let session = self.sessions.get(&a.placement.worker).ok_or(Error::Stale)?;
         next.rows.push(Row {
@@ -2066,6 +2171,7 @@ impl<C: Clock> Grid<C> {
         });
         self.commit_live_bounded(next, a.dispatch_deadline_ms, mono_deadline)?;
         self.proposals.remove(&a.lease);
+        self.read_checkpoint()?;
         if self.trusted_now()? >= a.dispatch_deadline_ms || self.last_mono >= mono_deadline {
             self.quarantine_key(&a.key)?;
             return Err(Error::Stale);
@@ -2078,7 +2184,7 @@ impl<C: Clock> Grid<C> {
                 admission: admission.clone(),
                 selection: pending.selection,
                 monotonic_deadline: mono_deadline,
-                owner_expires_ms: self.registry.owner(task, grant, now)?,
+                owner_expires_ms,
                 local_start: false,
                 local_delivery: None,
             },
@@ -3195,5 +3301,20 @@ impl<C: Clock> Grid<C> {
         self.live.remove(&hold.lease);
         self.live_edge(end, mono)?;
         Ok(signed)
+    }
+}
+
+#[cfg(test)]
+mod offer_time_tests {
+    use super::*;
+
+    #[test]
+    fn observation_anchor_arithmetic_is_checked() {
+        let cap = Grid::<SystemClock>::observation_mono_cap;
+        assert_eq!(cap(10_500, 500, 10_100).unwrap(), 100);
+        assert_eq!(cap(10_500, 500, 10_500).unwrap(), 500);
+        assert!(cap(10_500, 500, 9_999).is_err());
+        assert!(cap(10_500, 500, 10_501).is_err());
+        assert!(cap(10_500, 99, 10_100).is_err());
     }
 }

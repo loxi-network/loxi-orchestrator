@@ -971,11 +971,13 @@ pub fn propose(
     t: &TaskRequest,
     gr: &SignedOwnerGrant,
 ) -> SignedAdmission {
+    let offer = g.catalogue(t, gr).unwrap().remove(0);
     let body = g
         .propose(
             t,
             gr,
             context(&t.key.domain.0 .0, Purpose::Admission, Audience::Grid),
+            &offer,
         )
         .unwrap();
     SignedAdmission {

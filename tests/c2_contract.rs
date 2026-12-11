@@ -53,6 +53,7 @@ fn custody_denial_and_persist_failure_do_not_commit_pending() {
 fn pending_custody_confirm_refresh_and_exact_union() {
     let (temp, f, custody, _, _, mut g) = setup();
     let gr = grant(&f.task, 1);
+    let offer = g.catalogue(&f.task, &gr).unwrap().remove(0);
     let a = propose(&mut g, &f.task, &gr);
     let h = pending(&mut g, &f.task, &gr, &a);
     let secret = custody.secret(&h);
@@ -65,11 +66,13 @@ fn pending_custody_confirm_refresh_and_exact_union() {
     let mut other = f.task.clone();
     other.key.request = RequestId([2; 16]);
     let other_gr = grant(&other, 2);
+    assert!(g.catalogue(&other, &other_gr).unwrap().is_empty());
     assert!(g
         .propose(
             &other,
             &other_gr,
-            context("domain-a", Purpose::Admission, Audience::Grid)
+            context("domain-a", Purpose::Admission, Audience::Grid),
+            &offer,
         )
         .is_err());
     let mut c = Confirm {
@@ -324,6 +327,7 @@ fn process_crash_before_and_after_pending_commit() {
 #[test]
 fn exact_union_consumes_each_quota_once_and_denies_fifth() {
     let (_temp, f, _, _, _, mut g) = setup();
+    let offer = g.catalogue(&f.task, &grant(&f.task, 5)).unwrap().remove(0);
     let mut s = f.snapshot.clone();
     for n in 1..=4u8 {
         let mut task = f.task.clone();
@@ -349,11 +353,13 @@ fn exact_union_consumes_each_quota_once_and_denies_fifth() {
     let mut task = f.task.clone();
     task.key.request = RequestId([5; 16]);
     let gr = grant(&task, 5);
+    assert!(g.catalogue(&task, &gr).unwrap().is_empty());
     assert!(g
         .propose(
             &task,
             &gr,
-            context("domain-a", Purpose::Admission, Audience::Grid)
+            context("domain-a", Purpose::Admission, Audience::Grid),
+            &offer,
         )
         .is_err());
     assert!(g.entry(&task, &gr).unwrap().is_none());
@@ -504,6 +510,21 @@ fn provider_duration_denials_are_exact_not_clamped() {
             27,
             if case == 2 { None } else { Some(2000) },
         );
+        // Capture a genuine previously eligible offer. The provider policy
+        // below no longer admits this plan; no alternate plan may substitute.
+        let offer = {
+            let old = Temp::new();
+            let custody = Arc::new(Custody {
+                dir: old.custody(),
+                mode: AtomicU8::new(0),
+            });
+            let mut grid =
+                Grid::create(&old.store(), registry(&f, custody), ManualClock::new()).unwrap();
+            register(&mut grid, &f, f.snapshot.clone(), NOW);
+            grid.catalogue(&f.task, &grant(&f.task, 1))
+                .unwrap()
+                .remove(0)
+        };
         let rule = &mut f.provider_policy.rules.0[0];
         match case {
             0 => {
@@ -556,7 +577,8 @@ fn provider_duration_denials_are_exact_not_clamped() {
             .propose(
                 &f.task,
                 &gr,
-                context("domain-a", Purpose::Admission, Audience::Grid)
+                context("domain-a", Purpose::Admission, Audience::Grid),
+                &offer,
             )
             .is_err());
         assert!(g.entry(&f.task, &gr).unwrap().is_none());

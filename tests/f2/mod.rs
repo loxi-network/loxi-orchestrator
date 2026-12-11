@@ -248,8 +248,14 @@ fn prepare_duration<C: Clock>(
     task.requirement.result_target = result_target;
     task.requirement.inputs.0[0] = payload(14, INPUT);
     let grant = support::grant(&task, 1);
+    let offer = grid.catalogue(&task, &grant).unwrap().remove(0);
     let body = grid
-        .propose(&task, &grant, context("domain-a", Purpose::Admission))
+        .propose(
+            &task,
+            &grant,
+            context("domain-a", Purpose::Admission),
+            &offer,
+        )
         .unwrap();
     let admission = SignedAdmission {
         signature: sign(&body),

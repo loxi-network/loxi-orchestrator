@@ -334,9 +334,15 @@ fn create(path: &Path, r: &Registry, c: &ManualClock) -> Grid<ManualClock> {
     Grid::create(path, r, c.clone()).unwrap()
 }
 fn propose(grid: &mut Grid<ManualClock>, t: &TaskRequest, g: &SignedOwnerGrant) -> SignedAdmission {
+    let offer = grid.catalogue(t, g).unwrap().remove(0);
     signed_admission(
-        grid.propose(t, g, context(&t.key.domain.0 .0, Purpose::Admission))
-            .unwrap(),
+        grid.propose(
+            t,
+            g,
+            context(&t.key.domain.0 .0, Purpose::Admission),
+            &offer,
+        )
+        .unwrap(),
     )
 }
 fn held(outcome: AdmissionOutcome) -> Hold {
@@ -1144,7 +1150,8 @@ fn f1_execution_cap_exactly_bound_to_intent_and_start() {
     let ga = signed_grant(&a, 1);
     let mut ctx = context("domain-a", Purpose::Admission);
     ctx.validity.expires_ms = NOW + 500;
-    let pa = signed_admission(g.propose(&a, &ga, ctx).unwrap());
+    let offer = g.catalogue(&a, &ga).unwrap().remove(0);
+    let pa = signed_admission(g.propose(&a, &ga, ctx, &offer).unwrap());
     let hold = held(g.admit(&a, &ga, &pa).unwrap());
     confirm_refresh(&mut g, &a, &ga, &hold, NOW);
     let mut tr = SimTransport::default();
@@ -2133,7 +2140,8 @@ fn rsa_signature_real_and_algorithm_confusion_rejected() {
         loxi_core::Signature(List(signer.sign(&encode(&grant.body).unwrap()).to_vec()));
     let mut ctx = context("domain-a", Purpose::Admission);
     ctx.algorithm = SignatureAlgorithm::Rs256;
-    let body = g.propose(&t, &grant, ctx).unwrap();
+    let offer = g.catalogue(&t, &grant).unwrap().remove(0);
+    let body = g.propose(&t, &grant, ctx, &offer).unwrap();
     let admission = SignedAdmission {
         signature: loxi_core::Signature(List(signer.sign(&encode(&body).unwrap()).to_vec())),
         body,
