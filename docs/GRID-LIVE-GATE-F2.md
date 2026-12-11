@@ -1,50 +1,34 @@
 # LOXI-40 F2 — local live effects and canonical ticket acceptance
 
-## Scope and exact references
+## Scope and local delivery
 
-| Component | Commit | Tree |
-| --- | --- | --- |
-| Approved F1 base | 72083cf9940a8c63170d5d382eaad746c56c6b8a | e776d02dd22f3c88f35d94c3266cbbe9217fb0bf |
-| Core | 9313bd761f96da1b609326ef77dedbc1bc24bbb5 | b1aa5a834e1fd338fe98ddc09c1f5070f3785fd0 |
-| Architect SDK | 4ac65d21b5f8e06bb430722b9ce479802e6c562a | ffd203833dc0d36b55def998c0579c00c0051979 |
-| Worker SDK | 11aaf74d3437f41ca42972d66b5d5fbad6a7b5ec | aec6468c351098ea2eadcfda7cb33c145dffb16a |
-| AI Architect | 6c23efeed9c08899cfd94a0d1b5b4c17653212fd | ad5592871f7898bc14a45c46716c38f7d5ab63e6 |
-| AI Worker B2 | 2aebb066885791589d5ec049b90fd3f3079e767a | 13d71b0468f29a3e8cd6fcbe7077bc760b5858db |
+See [the current Grid contract](ORCHESTRATOR-V1.md) for exact pin and journal.
+F2 is a privileged in-process boundary, not a remote SDK or production runtime.
 
-F1's private journal V2, original proof/receipt, compatibility and Core wire
-remain byte-compatible and unchanged. No new wire credential, routing,
-ranking, retry, fallback or automatic release. F2 is an in-process privileged
-local boundary, not an implementation of a remote SDK or a production runtime.
-
-## Supported local delivery
-
-The new supported flow is `admit` -> `dispatch_local_once` -> independently
-authenticated original assignment -> explicit F2 operation. Local dispatch
-uses the existing durable single-intent dispatch transaction and a concrete
-private in-process queue entry containing the original hold and intent;
-the task, grant, admission and recovery secret remain in Grid's live state.
-There is no injected transport/executor callback in this enqueue, no
-reentrant lock acquisition and no detached start permit. An enqueue result
-means acceptance into that local queue only, not worker execution, data
-authorization, a positive stop or proof of release.
-
-F2 requires both the durable Dispatched/enqueued row and the matching
-private local queue entry; a legacy `dispatch_once` with an arbitrary
-trusted Transport cannot enter the new effect flow. Neither dispatch path
-can run again for the same intent. Legacy callers retain their original
-trusted transport/filesystem assumptions. F1 observations are readback,
-not invocation rights. This local handoff does not export the recovery
-secret or implement an authenticated remote assignment delivery protocol.
+The local path is Pending -> original role5 -> positive role6 -> authenticated
+current own charge -> dispatch_local_once -> exact Node barrier -> local
+first effect (privileged no-effect pre-read may precede barrier). The local queue
+holds the exact original signed start evidence; no recovery preimage enters
+the journal, live assignment, or any start/data effect. Independent external
+recovery custody is established before Pending, not at delivery. Both remote
+transport dispatch and local dispatch share one intent and one-shot start
+command. Only the local delivery path enters F2. An accepted send is not
+physical execution or a stop proof. No automatic retry, fallback or release.
 
 ## Serialized actual effect entry
 
-Every F2 operation requires the original signed task/grant/admission
-binding, exact hold/intent/lease/fence, registered worker session and
-current owner session. Grid checks its actual durable snapshot and private
-local delivery, worker key, exact current registry, original Idle report,
-inventory/profile/policy, signed admission window, runtime UTC deadline
-and nonregressive local monotonic deadline. Quarantined, cancelled,
-settled, expired, revoked or reopened recovery-only rows cannot enter.
+Every F2 operation binds the original signed grant/admission, task, hold,
+role5/6, intent, role7, original provider selection and role14 where required.
+Before first effect the original Dd/start and current registry/session/own
+charge must remain live. After independently proven first-effect acceptance,
+the original credential TTL and Dd are historical, not runtime limits.
+The exact current independent authority must attest original/current scope,
+current Node custody/continuity, accepted time, revocation and current horizon.
+The optional agreed cap is derived from the durable barrier, never Dd.
+Cancelled, settled, revoked, ambiguous effects or reopened recovery-only
+deliveries do not authorize new effects. OriginalProcessOnly may regain
+fresh Active authority in the same process only from exact historical
+handoff and independent continuity evidence; no recovered start permit.
 The exclusive Grid borrow spans the gate and bounded local effect; a
 multi-threaded host must use the same Grid lock for all operations,
 including cancellation, registry replacement and settlement.
@@ -53,9 +37,14 @@ Mandatory `EffectAuthority`/ `EffectAccess` serialize real caller/session,
 scope, independent current durable custody, current revocation and
 independent UTC through the operation. Scope is the full Core lease
 correlation, original owner session, semantic/intent digests and exact
-action. For data actions it includes the original canonical ticket body
-and signed frame digest; for start it includes ordered input ticket
-digests. No scope, observation, ticket or previous authority sample can
+action, exact role14 wrapper digest where present, and exact signed
+credential preimages, original selection, current policy and watermark in
+EffectRecords. For start it includes ordered input ticket preimages/digests.
+EffectAccess::mediate is the mandatory privileged Node/data mediation
+boundary for effects, consuming the opaque one-use Node permission and
+durable quota/replay under actual current authority. It must recheck actual
+local cap and Dd (before first effect) after its own callbacks/flush.
+An accepted first effect is independently observed, never a Grid boolean. No scope, observation, ticket or previous authority sample can
 be used as a detached permit. There is no default implementation.
 
 The gate checks bounded exact durable bytes before/after authority
@@ -68,7 +57,7 @@ cannot manufacture a success. The unconditional outer continuity check
 also runs after errors, before trust closure can write. Detected
 inconsistent disk state poisons rather than overwrites it.
 
-Only explicit local bounded read, stage and start operations can enter;
+Only explicit local bounded read, stage, start and result commit operations can enter;
 no public generic callback carrying a live permit. The privileged
 authority and adapters MUST be local, nonblocking at entry, not call
 back into Grid and not wait for remote data/network/long inference.
@@ -86,12 +75,23 @@ by the independent configured issuer outside the Grid lock. No private
 signing key or signer callback is embedded. The accepted candidate is
 verified with the current configured public key (exact issuer, key ID,
 algorithm and canonical body bytes), exact DataPlane audience and
-DataAccess purpose, policy generation and key scope, rights and exact
-payload reference, and Core's `DataTicket::bind`. Read permits only an
-original input/parameters reference. StageWrite additionally requires
+DataAccess (Read) or StageWrite purpose, policy generation and key scope, rights and exact
+payload reference, exact DataTarget descriptor/digest and cumulative permission limit, and Core's `DataTicket::bind`. Read permits only an
+original input/parameters reference. StageWrite has the exact domain authority issuer and additionally requires
 external typed descriptor authorization and cumulative quota.
-Ticket expiry must not exceed runtime, dispatch or revocation bounds
-or Core's original credential windows. The gate separately authorizes
+Signed phases are disjoint:
+* PreBarrierRead: privileged read without task effect, no role14; no module
+  disclosure, stage, launch or reuse after barrier.
+* FirstEffectRead: exact role14, no prior accepted effect required; the
+  privileged Node gate mediates this exact first effect and consumes its
+  opaque permission, independently attesting acceptance before return.
+* Active: exact role14 and independently proven first effect; new fresh
+  ticket after original TTL is valid only under exact current authority and
+  optional cap. No new start or reset.
+
+First two phases retain Dd/role7 expiry and fresh authority, including any
+cap already in force. Active is limited by current scope/revocation and the
+optional barrier-based cap, not original Dd/TTL. The gate separately authorizes
 acceptance/issuance; signing alone does not register a usable ticket.
 No ticket is disclosed or accepted into this flow after a failed gate.
 
@@ -103,17 +103,23 @@ authorization and live state. The actual effect claims the ticket once
 before invocation. A read is marked complete only after verified content
 length/hash and all postguard checks; raw bytes are returned only then.
 Stage validates actual supplied bytes and requires separate StageWrite
-authorization and a prior local start attempt with successful gate.
+authorization and independently verified Active phase.
 The provider must enforce actual owner/ref/correlation, private durable
 idempotency and quota; the Grid cannot turn a synthetic provider return
-into a verified durable external stage. There is no publication API.
+into a verified durable external stage. publish_local accepts a distinct
+SignedResultCommit under ResultPublication, original PublishResult target,
+exact staged digest/payload and current Active authority. StageWrite alone
+is insufficient. The privileged service must establish durable staged
+custody and commit idempotency; neither successful publication nor result
+availability is stop proof.
 
 No new ticket state is added to the durable F1 journal. These bounded
 in-memory claims are valid only for the exact local delivery and live
 lease. A restart does not restore local delivery, ticket claims or
 start authority; unresolved durable holds remain Unknown/Quarantined.
-Independent issuer must enforce its own uniqueness across restarts;
-the Grid does not claim a global persistent issuer nonce journal.
+Independent privileged Node/data authority must enforce durable cumulative
+quota and replay across restarts and exact commit idempotency; the Grid
+does not claim a global persistent issuer nonce journal.
 An externally signed candidate cannot bypass the local issuance
 record even if its signature is valid.
 
@@ -130,8 +136,8 @@ input/content policy, physical resource/process custody and artifact
 policy. The local start marker is set before invoking a bounded
 nonblocking starter, at most once per live delivery. Adapter sees
 only exact task/profile/resources/correlation and input buffers plus
-effect-entry and actual runtime deadlines, never a grant, signature,
-ticket or recovery secret. Start acceptance is not settlement.
+effect-entry horizons, exact original signed start/barrier wrappers and
+optional agreed cap, never a recovery secret. Start acceptance is not settlement.
 
 If the provider/starter reports an error or the postgate fails after
 entry, return TransportUnknown, retain/quarantine the hold and prevent
@@ -144,35 +150,11 @@ supervisor settlement/recovery obligations are unchanged.
 
 ## Verification and remaining gates
 
-Use the already available private Cargo cache, a fresh ignored target,
-offline locked, one heavy lane:
-
-```sh
-export CARGO_HOME="$PWD/.local/cargo-home"
-export CARGO_TARGET_DIR="$PWD/.local/target-f2-review"
-export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1
-cargo fmt --check
-cargo check --offline --locked
-cargo test --offline --locked -- --test-threads=1
-```
-
-Tests use the real Grid and durable filesystem with synthetic signed
-authority and local effect counters/bytes; no real provider, hardware
-start, network, inference or credentials. They cover canonical ticket
-correlation/signature/audience/rights/ref/nonce, exclusive deadlines,
-ordinary denial, omission/suppression, rollback/poison, lost effects,
-cancel/revoke/settle/reopen, legacy separation and serialized
-concurrent start contenders. The F1 regression suite is retained.
-
-Remaining blockers: actual independent durable custody/anti-rollback
-anchor, authenticated peer and time source, external issuer signing and
-persistent issuer nonce authority, real private data provider and
-domain quota/privacy/content policy, physical custody/start/stop and
-worker SDK durable invocation adapter, remote delivery/egress protocol
-and recovery-secret custody. AI Worker input tokenizer/semantic
-validation and atomic output+report staging are not supplied by
-this per-ref local boundary. The existing SDK interfaces require
-real same-boundary adapters; none is added in another repo. An actual
-remote effect cannot be implemented by returning a detached
-`LiveView` or by holding a Grid lock while awaiting remote I/O.
-V1 migration remains separately reviewed and unsupported.
+Use Rust 1.88 and the existing exact Cargo cache, offline/locked with a
+single build job and fresh ignored target. `tests/f2_contract.rs` exercises
+the historical F2 regression objectives and duration/phase cases against
+the current Core contract, with
+synthetic independent scope/time/checkpoint authority and local providers.
+Actual nonblocking executor, physical custody, private data store, artifact
+verification and stop proof remain integration gates. No fixture establishes
+production availability or physical guarantees.
