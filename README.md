@@ -13,3 +13,7 @@ recovery custody interface must durably bind the original preimage before
 Pending; no preimage travels in assignment or start. Physical custody, real
 process stop, external trust integrations and consumer alignment remain
 separate integration gates. Core is pinned to its reviewed Git commit.
+
+Development and QA use the exact Rust 1.100.1 toolchain pinned in
+`rust-toolchain.toml`. Install it explicitly without changing the global
+default; use the existing Cargo cache with locked, offline resolution.

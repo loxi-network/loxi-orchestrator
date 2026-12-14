@@ -3,8 +3,8 @@
 The filename is historical; this document describes only the current candidate.
 Base Grid: `aaceb6eba23cf1c5399bb05bb412f285ad68017f`, tree
 `e8ef420104ebf6e49a00692450f193d3463fde45`.
-Core pin: `438486424682d558ef21d7c5b81b175b64a5f6d4`, tree
-`15400f9367ad2cc5ec02dd6683c8fbb0e3850e7f`.
+Core pin: `2a3c70f922e6e23b1352fc591cf28d41969c605f`, tree
+`149b3088908c91c746115c21d6c8be3bf450462c`.
 Normative design: LOXI-43/G0 and LOXI-75 duration/provider policy,
 residuals > corrections > original duration draft; earlier R3/R4 and
 revocation clarification apply only where compatible. Exact offer seam and
@@ -177,7 +177,8 @@ cross-process rollback anchor is provided by this library.
 
 ## Verification and scope
 
-Use an already available exact Cargo cache and Rust 1.88, offline/locked,
+Use an already available exact Cargo cache and the installed Rust 1.100.1
+toolchain pinned in `rust-toolchain.toml`, offline/locked,
 one compilation job and a fresh ignored target; do not fetch dependencies
 or change pins as part of verification. The integration tests use synthetic
 authority, signed fixtures, process crash and private temporary journal

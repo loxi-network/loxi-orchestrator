@@ -194,7 +194,7 @@ checksum = "f9fbbcab51052fe104eb5e5d351cf728d30a5be1fe14d9be8a3b097481fb97de"
 [[package]]
 name = "loxi-core"
 version = "1.0.0"
-source = "git+https://github.com/loxi-network/loxi-core.git?rev=438486424682d558ef21d7c5b81b175b64a5f6d4#438486424682d558ef21d7c5b81b175b64a5f6d4"
+source = "git+https://github.com/loxi-network/loxi-core.git?rev=2a3c70f922e6e23b1352fc591cf28d41969c605f#2a3c70f922e6e23b1352fc591cf28d41969c605f"
 dependencies = [
  "sha2",
 ]
