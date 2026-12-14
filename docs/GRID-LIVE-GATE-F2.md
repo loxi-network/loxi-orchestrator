@@ -150,7 +150,8 @@ supervisor settlement/recovery obligations are unchanged.
 
 ## Verification and remaining gates
 
-Use Rust 1.88 and the existing exact Cargo cache, offline/locked with a
+Use the exact Rust 1.100.1 toolchain pinned in `rust-toolchain.toml` and the
+existing exact Cargo cache, offline/locked with a
 single build job and fresh ignored target. `tests/f2_contract.rs` exercises
 the historical F2 regression objectives and duration/phase cases against
 the current Core contract, with
